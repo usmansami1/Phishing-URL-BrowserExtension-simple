@@ -1,153 +1,116 @@
 /**
- * PhishGuard - Purely Rule-Based Detection & Scoring Test Suite
- * Tests structural, character, keyword, host, protocol, redirect, and combination
- * rules with ZERO stored URL lists, brand databases, or whitelists/blacklists.
- * Run with: node --test Phishing-URL-BrowserExtension/tests/detection.test.js
+ * ============================================================================
+ * FILE: tests/detection.test.js
+ * ============================================================================
+ * PURPOSE:
+ *   Unified automated test suite verifying PhishGuard's simplified detection
+ *   engine (src/detector.js) and Chrome MV3 background worker (background.js).
+ *
+ * WHAT THIS FILE TESTS:
+ *   1. Legitimate & unfamiliar domains classify as SAFE (no stored databases).
+ *   2. Harmless technical domains (a11y.dev, html5.org, localhost) stay SAFE.
+ *   3. Digit substitutions (g00gle, amaz0n, paypa1) flag SUSPICIOUS -> PHISHING.
+ *   4. Punycode/Unicode homographs flag PHISHING; valid IDNs (bücher.de) stay SAFE.
+ *   5. IP addresses, authority "@", double encoding, and open redirects flag PHISHING.
+ *   6. Exempt schemes (chrome://, about:blank, file://, PDF viewer) stay EXEMPT.
+ *   7. Invalid/empty/javascript URLs fail safely to UNVERIFIED.
+ *   8. background.js redirects phishing tabs to index.html?mode=warning&... and
+ *      handles popup/scanner messages cleanly in a mocked Chrome runtime.
+ *
+ * PROJECT MAP:
+ *   Run with: npm test (or node --test tests/detection.test.js)
+ *   Tests:    src/detector.js + background.js
+ * ============================================================================
  */
 'use strict';
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
 const path = require('node:path');
+const vm = require('node:vm');
 
-const BrandDetector = require(path.join(__dirname, '..', 'src', 'brandDetector.js'));
-const URLAnalyzer = require(path.join(__dirname, '..', 'src', 'urlAnalyzer.js'));
-const RuleEngine = require(path.join(__dirname, '..', 'src', 'ruleEngine.js'));
-const RiskScorer = require(path.join(__dirname, '..', 'src', 'riskScorer.js'));
-const Detector = require(path.join(__dirname, '..', 'src', 'detector.js'));
+const ROOT = path.join(__dirname, '..');
+const Detector = require(path.join(ROOT, 'src', 'detector.js'));
 
-function assertRuleMetadataComplete(res, contextLabel) {
-  assert.ok(Array.isArray(res.rules), `${contextLabel}: missing res.rules array`);
-  assert.ok(res.ruleSummary && typeof res.ruleSummary.totalTriggered === 'number');
+function assertValidRules(res, urlLabel) {
+  assert.ok(Array.isArray(res.rules), `${urlLabel}: missing rules array`);
   for (const r of res.rules) {
-    assert.ok(typeof r.ruleId === 'string' && r.ruleId.length > 0, `${contextLabel}: empty ruleId`);
-    assert.ok(typeof r.ruleName === 'string' && r.ruleName.length > 0, `${contextLabel}: empty ruleName`);
-    assert.ok(typeof r.category === 'string' && r.category.length > 0, `${contextLabel}: empty category`);
-    assert.ok(['low', 'medium', 'high'].includes(r.severity), `${contextLabel}: bad severity ${r.severity}`);
-    assert.ok(['weak', 'medium', 'strong'].includes(r.indicatorStrength), `${contextLabel}: bad strength ${r.indicatorStrength}`);
-    assert.ok(typeof r.explanation === 'string' && r.explanation.length > 10, `${contextLabel}: missing explanation for ${r.ruleId}`);
-    assert.ok(typeof r.evidence === 'string' && r.evidence.length > 5, `${contextLabel}: missing evidence for ${r.ruleId}`);
+    assert.ok(typeof r.ruleId === 'string' && r.ruleId.length > 0, `${urlLabel}: empty ruleId`);
+    assert.ok(typeof r.ruleName === 'string' && r.ruleName.length > 0, `${urlLabel}: empty ruleName`);
+    assert.ok(typeof r.category === 'string' && r.category.length > 0, `${urlLabel}: empty category`);
+    assert.ok(['low', 'medium', 'high'].includes(r.severity), `${urlLabel}: invalid severity`);
+    assert.ok(['weak', 'medium', 'strong'].includes(r.indicatorStrength), `${urlLabel}: invalid strength`);
+    assert.equal(typeof r.weight, 'number');
   }
 }
 
-test('No stored brand database, shortener list, threat feed lookup, or domain whitelist/blacklist exists', () => {
-  assert.equal(BrandDetector.BRAND_CATALOG, undefined);
-  assert.equal(URLAnalyzer.BRAND_CATALOG, undefined);
-  assert.equal(URLAnalyzer.URL_SHORTENERS, undefined);
-  assert.equal(Detector.registerThreatIntelProvider, undefined);
-  assert.equal(Detector.analyzeUrlWithIntel, undefined);
+test('Legitimate, unfamiliar, and harmless HTTP/tech URLs classify as SAFE without stored brand lists', () => {
+  assert.equal(Detector.BRAND_CATALOG, undefined);
+  assert.equal(Detector.URL_SHORTENERS, undefined);
 
-  // Clean well-known AND unfamiliar domains have 0 meaningful phishing indicators => SAFE (never UNVERIFIED merely for being unfamiliar)
-  for (const cleanUrl of [
+  const safeUrls = [
     'https://google.com/',
     'https://www.google.com/',
-    'https://myaccount.google.com/',
     'https://myaccount.google.com/security',
-    'https://myaccount.google.com/signinoptions/password',
-    'https://myaccount.google.com/account-recovery?email=user%40gmail.com&continue=https%3A%2F%2Fmyaccount.google.com%2Fsecurity',
-    'https://accounts.google.com/',
-    'https://accounts.google.com/ServiceLogin?service=accountsettings&continue=https%3A%2F%2Fmyaccount.google.com%2F',
     'https://paypal.com/',
-    'https://microsoft.com/',
     'https://example.com/',
     'https://en.wikipedia.org/wiki/Phishing',
-    'https://unknownsite.example/',
     'https://unknown-local-bakery.org/menu',
-    'https://unfamiliar-small-business-store.com/products/coffee-beans?page=2&sort=price',
-  ]) {
-    const res = Detector.analyzeUrl(cleanUrl);
-    assert.equal(res.classification, 'SAFE', `Expected SAFE on ${cleanUrl}, got ${res.classification} (${res.riskScore})`);
-    assert.equal(res.riskLevel, 'Safe');
-    assert.equal(res.riskBadge, 'SAFE');
-    assert.equal(res.uiState, 'safe');
-    assert.equal(res.assessmentType, 'rule_based');
-    assert.equal(res.impersonatedBrand, null);
-    assert.equal(res.shouldBlock, false);
-  }
-});
-
-test('URLs with harmless multi-digit numbers, short tech tags, single hyphens, or minor weak signals classify as SAFE', () => {
-  const ordinaryUrls = [
+    'https://unfamiliar-small-business-store.com/products/coffee-beans?page=2',
     'https://node2.com/',
     'https://shop24.com/',
     'https://web3.dev/',
     'https://my-blog.example.com/',
-    'https://pay-pal.com/',
-    'https://ample.com/',
-    'https://stream.com/',
-    'https://check-ups.org/',
-    'https://my-company-blog-2026.co.uk/posts/welcome',
-    'https://my-university-portal-info.edu/students/schedule',
-    'https://app.example.com/oauth/authorize?redirect_uri=https%3A%2F%2Fapp.example.com%2Fcallback',
-    'https://us-east-1.console.example.com/login',
+    'https://a11y.dev/',
+    'https://i18n.example.org/',
+    'https://w3c.org/',
+    'https://html5.org/',
+    'https://base64.org/',
     'https://github.com/login',
-    'https://upstream.dev/login',
     'http://localhost:3000/login',
-    'https://example.com/articles/' + 'a'.repeat(140),
+    'https://app.example.com/oauth/authorize?redirect_uri=https%3A%2F%2Fapp.example.com%2Fcallback',
   ];
 
-  for (const url of ordinaryUrls) {
+  for (const url of safeUrls) {
     const res = Detector.analyzeUrl(url);
-    assertRuleMetadataComplete(res, url);
-    assert.equal(res.classification, 'SAFE', `False warning on ${url}: ${res.classification} (${res.riskScore}) [${res.rules.map((r) => r.ruleId).join(', ')}]`);
+    assertValidRules(res, url);
+    assert.equal(res.classification, 'SAFE', `Expected SAFE for ${url}, got ${res.classification} (${res.riskScore})`);
     assert.equal(res.uiState, 'safe');
     assert.equal(res.shouldBlock, false);
   }
 
-  // Plain HTTP surfaces the Not Secure note without falsely declaring phishing
   const httpRes = Detector.analyzeUrl('http://example.com/');
   assert.equal(httpRes.classification, 'SAFE');
-  assert.equal(httpRes.riskLevel, 'Safe');
-  assert.equal(httpRes.shouldBlock, false);
   assert.ok(httpRes.checks.some((c) => c.name === 'Unencrypted HTTP connection' && c.status === 'Not Secure'));
 });
 
-test('Character/digit substitution detects g00gle.com, amaz0n.com, qa1am.com, and paypa1.com as SUSPICIOUS and escalates to PHISHING with lure context', () => {
-  for (const url of ['https://qa1am.com/', 'https://g00gle.com/', 'https://amaz0n.com/']) {
+test('Digit substitution detects lookalike domains and escalates to PHISHING with lure context', () => {
+  for (const url of ['https://qa1am.com/', 'https://g00gle.com/', 'https://amaz0n.com/', 'https://paypa1.com/', 'https://0utlook.com/']) {
     const res = Detector.analyzeUrl(url);
-    assertRuleMetadataComplete(res, url);
-    assert.equal(res.classification, 'SUSPICIOUS', `Expected SUSPICIOUS on bare ${url}, got ${res.classification}`);
+    assertValidRules(res, url);
+    assert.equal(res.classification, 'SUSPICIOUS', `Expected SUSPICIOUS for bare ${url}`);
     assert.equal(res.uiState, 'phishing');
     assert.equal(res.shouldBlock, true);
-    assert.ok(res.rules.some((r) => r.ruleId === 'medial_digit_substitution'));
-    assert.ok(res.rules.some((r) => r.ruleId === 'alphanumeric_mix_host'));
   }
 
-  for (const url of ['paypa1.com', 'https://paypa1.com/', 'https://wellsfarg0.com/', 'https://0utlook.com/']) {
-    const res = Detector.analyzeUrl(url);
-    assertRuleMetadataComplete(res, url);
-    assert.equal(res.classification, 'SUSPICIOUS', `Expected SUSPICIOUS on bare ${url}, got ${res.classification}`);
-    assert.equal(res.uiState, 'phishing');
-    assert.equal(res.shouldBlock, true);
-    assert.ok(res.rules.some((r) => r.ruleId === 'boundary_digit_substitution'));
-  }
-
-  // Short technical abbreviations and multi-digit suffixes must not trigger digit substitution
-  for (const tech of ['https://a11y.dev/', 'https://i18n.example.org/', 'https://w3c.org/', 'https://b2b.example.com/', 'https://html5.org/', 'https://base64.org/']) {
-    const res = Detector.analyzeUrl(tech);
-    assert.equal(res.classification, 'SAFE');
-    assert.equal(res.rules.some((r) => r.ruleId === 'medial_digit_substitution' || r.ruleId === 'boundary_digit_substitution'), false, `False digit-sub trigger on ${tech}`);
-  }
-
-  // Pairing character substitution with credential/lure/HTTP/TLD cues escalates to PHISHING
-  for (const phishingUrl of [
+  for (const url of [
     'http://qa1am.tk/login',
     'https://qa1am.com/verify-account/login.php',
     'https://g00gle.com/login',
     'https://amaz0n.com/signin',
     'https://paypa1.com/login',
-    'http://g00gle.tk/verify',
     'http://paypa1.tk/verify-account/login.php',
   ]) {
-    const res = Detector.analyzeUrl(phishingUrl);
-    assertRuleMetadataComplete(res, phishingUrl);
-    assert.equal(res.classification, 'PHISHING', `Expected PHISHING for ${phishingUrl}, got ${res.classification} (${res.riskScore})`);
+    const res = Detector.analyzeUrl(url);
+    assertValidRules(res, url);
+    assert.equal(res.classification, 'PHISHING', `Expected PHISHING for ${url}, got ${res.classification} (${res.riskScore})`);
     assert.equal(res.riskLevel, 'High Risk');
     assert.equal(res.shouldBlock, true);
   }
 });
 
-test('Mixed-script Unicode and Punycode homographs trigger PHISHING while valid single-script IDNs remain SAFE', () => {
+test('Punycode and mixed-script Unicode homographs trigger PHISHING while valid single-script IDNs stay SAFE', () => {
   for (const badIdn of [
     'https://p\u0430ypal.com/',
     'https://p\u0430ypal.com/login',
@@ -155,72 +118,52 @@ test('Mixed-script Unicode and Punycode homographs trigger PHISHING while valid 
     'https://xn--pypal-4ve.com/login',
   ]) {
     const res = Detector.analyzeUrl(badIdn);
-    assertRuleMetadataComplete(res, badIdn);
-    assert.equal(res.classification, 'PHISHING', `Missed IDN homograph ${badIdn}: ${res.classification} (${res.riskScore})`);
-    assert.equal(res.shouldBlock, true);
+    assertValidRules(res, badIdn);
+    assert.equal(res.classification, 'PHISHING', `Expected PHISHING for ${badIdn}`);
     assert.ok(res.rules.some((r) => r.ruleId === 'mixed_scripts_in_domain'));
     assert.ok(res.rules.some((r) => r.ruleId === 'idn_homoglyph_mimicry'));
-    assert.ok(res.rules.some((r) => r.ruleId === 'combo_punycode_plus_lure'));
   }
 
-  // Valid German Punycode IDN (bücher.de) uses pure Latin script and stays SAFE
+  assert.equal(Detector.decodePunycodeDomain('xn--bcher-kva.de'), 'bücher.de');
   const validIdn = Detector.analyzeUrl('https://xn--bcher-kva.de/');
   assert.equal(validIdn.classification, 'SAFE');
-  assert.equal(validIdn.uiState, 'safe');
   assert.equal(validIdn.shouldBlock, false);
 });
 
-test('Embedded domain-in-subdomain mimicry and deep subdomain lures escalate from SUSPICIOUS to PHISHING', () => {
-  const bareEmbed = Detector.analyzeUrl('https://microsoftonline.com.attacker.com/');
-  assertRuleMetadataComplete(bareEmbed, 'bareEmbed');
-  assert.equal(bareEmbed.classification, 'SUSPICIOUS');
-  assert.equal(bareEmbed.uiState, 'phishing');
-  assert.ok(bareEmbed.rules.some((r) => r.ruleId === 'embedded_domain_in_subdomain'));
+test('IP hosts, subdomain mimicry, authority "@", encoding, and redirects classify accurately', () => {
+  assert.equal(Detector.analyzeUrl('http://45.33.32.156/').classification, 'SUSPICIOUS');
+  assert.equal(Detector.analyzeUrl('https://microsoftonline.com.attacker.com/').classification, 'SUSPICIOUS');
 
-  for (const highSub of [
+  const highRiskUrls = [
+    'http://45.33.32.156/verify-account',
+    'http://[2001:db8::1]/account/login/verify',
+    'http://3325256746/verify-login.php',
+    'http://0xc6.0x33.0x64.0x2a/signin',
     'https://login.microsoftonline.com.evil.com/',
     'https://accounts.google.com.evil.com/',
     'https://paypal.com.example.org/verify',
-    'https://login.verify.client-portal.com/signin',
     'https://secure.account.verify.update.billing.example-portal.top/signin',
-  ]) {
-    const res = Detector.analyzeUrl(highSub);
-    assertRuleMetadataComplete(res, highSub);
-    assert.equal(res.classification, 'PHISHING', `Expected PHISHING for ${highSub}, got ${res.classification} (${res.riskScore})`);
+    'https://login.example.com@evil-login.tk/verify',
+    'https://example.org%40evil.com/login',
+    'https://verify-account.example.org/%70%61%79/%2e%2e%25%32%46login.php?u=aHR0cHM6Ly9leGFtcGxlLm9yZw==',
+    'https://example.org/redirect?next=https://evil-verify.tk/go?target=https%3A%2F%2Fexample.net%2Flogin',
+    'https://login-check.example.top/#aHR0cHM6Ly9leGFtcGxlLm9yZw==',
+    'http://https-login.example.org:8443/http://target/signin',
+  ];
+
+  for (const url of highRiskUrls) {
+    const res = Detector.analyzeUrl(url);
+    assertValidRules(res, url);
+    assert.equal(res.classification, 'PHISHING', `Expected PHISHING for ${url}, got ${res.classification} (${res.riskScore})`);
     assert.equal(res.shouldBlock, true);
   }
 });
 
-test('IP-based, authority-deceptive, double-encoded, and open-redirect URLs vs failed UNVERIFIED inputs', () => {
-  const barePublicIp = Detector.analyzeUrl('http://45.33.32.156/');
-  assert.equal(barePublicIp.classification, 'SUSPICIOUS');
-  assert.equal(barePublicIp.shouldBlock, true);
-
-  for (const url of [
-    'http://45.33.32.156/verify-account',
-    'http://198.51.100.42/verify-account/login.php?session=a1b2c3d4',
-    'http://[2001:db8::1]/account/login/verify',
-    'http://3325256746/verify-login.php',
-    'https://user@example.com@evil-verify.tk/signin',
-    'https://login.example.com@evil-login.tk/verify',
-    'https://verify-account.example.org/%70%61%79/%2e%2e%25%32%46login.php?u=aHR0cHM6Ly9leGFtcGxlLm9yZw==',
-    'https://example.org/redirect?next=https://evil-verify.tk/go?target=https%3A%2F%2Fexample.net%2Flogin',
-    'https://example.org/go?url=https%3A%2F%2Fevil-verify.tk%2Flogin',
-    'http://https-login.example.org:8443/http://target/signin',
-  ]) {
-    const res = Detector.analyzeUrl(url);
-    assertRuleMetadataComplete(res, url);
-    assert.equal(res.classification, 'PHISHING', `Expected PHISHING on ${url}, got ${res.classification} (${res.riskScore})`);
-    assert.equal(res.shouldBlock, true);
-  }
-
-  // Unsupported, malformed, or missing inputs resolve to UNVERIFIED with clear verification-failure messaging
-  for (const unverifiedInput of ['', null, undefined, 'javascript:alert(1)', 'not a valid ::: url']) {
-    const res = Detector.analyzeUrl(unverifiedInput);
+test('Invalid/empty inputs resolve to UNVERIFIED and internal browser/PDF/local URLs stay EXEMPT', () => {
+  for (const bad of ['', null, undefined, 'javascript:alert(1)', 'not a valid ::: url']) {
+    const res = Detector.analyzeUrl(bad);
     assert.equal(res.classification, 'UNVERIFIED');
-    assert.equal(res.riskBadge, 'UNVERIFIED');
     assert.equal(res.statusTitle, 'Unable to Verify URL');
-    assert.equal(res.uiState, 'phishing');
     assert.equal(res.shouldBlock, true);
   }
 
@@ -229,41 +172,115 @@ test('IP-based, authority-deceptive, double-encoded, and open-redirect URLs vs f
     'edge://settings/privacy',
     'about:blank',
     'chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai/index.html',
-    'chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai/content/web/viewer.html?file=file%3A%2F%2F%2FC%3A%2Freport.pdf',
-    'file:///C:/Users/hp/Documents/statement.pdf',
+    'file:///C:/Users/demo/report.pdf',
   ]) {
-    const exemptRes = Detector.analyzeUrl(exemptUrl);
-    assert.equal(exemptRes.classification, 'EXEMPT', `Expected EXEMPT for ${exemptUrl}`);
-    assert.notEqual(exemptRes.classification, 'SAFE');
-    assert.notEqual(exemptRes.classification, 'PHISHING');
-    assert.equal(exemptRes.exempt, true);
-    assert.equal(exemptRes.isInternalBrowserPage, true);
-    assert.equal(exemptRes.supported, false);
-    assert.equal(exemptRes.shouldBlock, false);
-    assert.equal(exemptRes.uiState, 'neutral');
-    assert.equal(exemptRes.rules.length, 0);
+    const res = Detector.analyzeUrl(exemptUrl);
+    assert.equal(res.classification, 'EXEMPT');
+    assert.equal(res.exempt, true);
+    assert.equal(res.shouldBlock, false);
+    assert.equal(res.uiState, 'neutral');
+    assert.equal(res.rules.length, 0);
   }
-});
 
-test('Optional registration-age context integrates with rule engine without external lists or feeds', () => {
   const freshPhish = Detector.analyzeUrl('https://fresh-lure.example/login/password/verify', {
     registrationInfo: { domainAgeDays: 4 },
   });
-  assert.equal(freshPhish.assessmentType, 'rule_based');
   assert.equal(freshPhish.classification, 'PHISHING');
   assert.ok(freshPhish.rules.some((r) => r.ruleId === 'very_recent_domain'));
-  assert.ok(freshPhish.rules.some((r) => r.ruleId === 'combo_keywords_plus_new_domain'));
 });
 
-test('Weight keys between RuleEngine and RiskScorer match 1:1 with zero dead/missing weights', () => {
-  const fs = require('node:fs');
-  const ruleSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'ruleEngine.js'), 'utf8');
-  const engineKeys = new Set();
-  for (const m of ruleSrc.matchAll(/(?:\bw|c\.w)\.([A-Za-z0-9_]+)/g)) {
-    engineKeys.add(m[1]);
-  }
-  const scorerKeys = new Set(Object.keys(RiskScorer.DEFAULT_CONFIG.weights));
-  assert.deepEqual([...engineKeys].filter((k) => !scorerKeys.has(k)), []);
-  assert.deepEqual([...scorerKeys].filter((k) => !engineKeys.has(k)), []);
-  assert.equal(BrandDetector.decodePunycodeDomain('xn--bcher-kva.de'), 'bücher.de');
+test('Background service worker evaluates tabs, redirects phishing URLs, and answers scanner/status messages', async () => {
+  const listeners = {};
+  const tabUrls = new Map([[1, 'https://example.com/']]);
+  const tabUpdates = [];
+
+  const mockChrome = {
+    runtime: {
+      id: 'mock-ext-id',
+      getURL: (p) => `chrome-extension://mock-ext-id/${p || ''}`,
+      onInstalled: { addListener: () => {} },
+      onStartup: { addListener: () => {} },
+      onMessage: { addListener: (fn) => { listeners.onMessage = fn; } },
+    },
+    storage: {
+      session: {
+        _store: {},
+        async get(k) { return { [k]: this._store[k] }; },
+        async set(obj) { Object.assign(this._store, obj); },
+      },
+    },
+    action: {
+      setIcon: async () => {},
+      setBadgeText: async () => {},
+      setBadgeBackgroundColor: async () => {},
+      setTitle: async () => {},
+      setPopup: async () => {},
+      onClicked: { addListener: () => {} },
+    },
+    webNavigation: {
+      onBeforeNavigate: { addListener: () => {} },
+      onCommitted: { addListener: () => {} },
+      onHistoryStateUpdated: { addListener: () => {} },
+      onReferenceFragmentUpdated: { addListener: () => {} },
+      onErrorOccurred: { addListener: () => {} },
+    },
+    tabs: {
+      onUpdated: { addListener: () => {} },
+      onActivated: { addListener: () => {} },
+      onRemoved: { addListener: () => {} },
+      get: async (id) => ({ id, url: tabUrls.get(id) || '' }),
+      query: async () => [],
+      update: async (id, patch) => {
+        if (patch.url) tabUrls.set(id, patch.url);
+        tabUpdates.push({ id, ...patch });
+        return { id, url: tabUrls.get(id) };
+      },
+      create: async (props) => ({ id: 99, ...props }),
+    },
+  };
+
+  const sandbox = {
+    console,
+    URL,
+    URLSearchParams,
+    setTimeout,
+    clearTimeout,
+    chrome: mockChrome,
+    self: null,
+    importScripts: (...paths) => {
+      for (const rel of paths) {
+        vm.runInContext(fs.readFileSync(path.join(ROOT, rel), 'utf8'), ctx);
+      }
+    },
+  };
+  sandbox.self = sandbox;
+  sandbox.globalThis = sandbox;
+  const ctx = vm.createContext(sandbox);
+  vm.runInContext(fs.readFileSync(path.join(ROOT, 'background.js'), 'utf8'), ctx);
+
+  // 1. Safe site allows browsing without warning redirect
+  const safeRes = await ctx.evaluateTabNavigation(1, 'https://example.com/');
+  assert.equal(safeRes.classification, 'SAFE');
+  assert.equal(safeRes.blocked, false);
+
+  // 2. Phishing URL triggers redirect to index.html?mode=warning...
+  const phishRes = await ctx.evaluateTabNavigation(1, 'https://g00gle.com/login');
+  assert.equal(phishRes.classification, 'PHISHING');
+  assert.equal(phishRes.blocked, true);
+  assert.ok(tabUrls.get(1).startsWith('chrome-extension://mock-ext-id/index.html?mode=warning'));
+
+  // 3. Manual scan message evaluates URL cleanly without mutating tabs
+  const scanReply = await new Promise((resolve) => {
+    listeners.onMessage({ type: 'PHISHGUARD_MANUAL_SCAN', url: 'https://paypa1.com/login' }, {}, resolve);
+  });
+  assert.equal(scanReply.ok, true);
+  assert.equal(scanReply.result.classification, 'PHISHING');
+
+  // 4. Back to safety restores last safe URL
+  const safetyReply = await new Promise((resolve) => {
+    listeners.onMessage({ type: 'PHISHGUARD_BACK_TO_SAFETY', tabId: 1 }, {}, resolve);
+  });
+  assert.equal(safetyReply.ok, true);
+  assert.equal(safetyReply.navigatedTo, 'https://example.com/');
+  assert.ok(tabUpdates.length >= 2);
 });

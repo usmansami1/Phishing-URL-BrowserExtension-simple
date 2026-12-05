@@ -1,12 +1,31 @@
+<!--
+  ============================================================================
+  FILE: index.html
+  ============================================================================
+  PURPOSE:
+    Single HTML entry point for PhishGuard (serves the Chrome extension
+    popup, full-tab security warning/status screens, and web preview).
+
+  WHAT THIS FILE CONTAINS:
+    1. Background video layers (#bgVideoSafe, #bgVideo) & dark glass panel.
+    2. Header controls (Status switcher buttons + "Check a URL" button).
+    3. Three views swapped smoothly inside #panelStage by src/app.js:
+       - #panelBody        : Active website security status & check list
+       - #confirmationView : "Are you sure you want to dismiss?" prompt
+       - #scannerView      : Manual URL Scanner input + feature-chip results
+
+  PROJECT MAP:
+    Styled by:  src/styles.css
+    Scripts:    src/detector.js (URL analysis engine) + src/app.js (UI logic)
+  ============================================================================
+-->
 <!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>PhishGuard – Security Status</title>
-  <script src="./src/popupBoot.js"></script>
   <link rel="stylesheet" href="./src/styles.css" />
-  <link rel="stylesheet" href="./src/scanner.css" />
 </head>
 <body class="app-screen state-neutral pg-booting">
   <!-- Viewport background videos: preloaded layers crossfade cleanly without flicker -->
@@ -299,13 +318,7 @@
     </footer>
   </main>
 
-  <script src="./src/brandDetector.js"></script>
-  <script src="./src/urlAnalyzer.js"></script>
-  <script src="./src/ruleEngine.js"></script>
-  <script src="./src/riskScorer.js"></script>
   <script src="./src/detector.js"></script>
-  <script src="./src/transitions.js"></script>
   <script src="./src/app.js"></script>
-  <script src="./src/scanner.js"></script>
 </body>
 </html>

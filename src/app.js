@@ -1,16 +1,68 @@
 /**
- * PhishGuard Extension - UI State Controller
- * Integrates the live URL detection engine and background service worker
- * with the existing Safe and Phishing full-screen / popup interfaces.
+ * ============================================================================
+ * FILE: src/app.js
+ * ============================================================================
+ * PURPOSE:
+ *   Unified UI controller for PhishGuard. Drives all 3 views inside index.html
+ *   (Status View, Dismiss Confirmation View, and Manual URL Scanner View) and
+ *   supports both Chrome Extension mode and standalone Web Preview mode.
+ *
+ * WHAT THIS FILE DOES:
+ *   1. Applies early popup CSS classes (pg-popup, pg-hydrating) safely without
+ *      inline HTML scripts (Chrome Manifest V3 CSP compliant).
+ *   2. Coordinates smooth CSS transitions between Status, Confirmation, and
+ *      Manual Scanner views inside #panelStage without reloading the page.
+ *   3. Renders live website verdicts (SAFE, SUSPICIOUS, PHISHING, UNVERIFIED,
+ *      EXEMPT) and updates icons, badges, domain fields, checks, and videos.
+ *   4. Handles Manual URL Scanner input validation, offline scanning via
+ *      PhishGuardDetector, and feature-chip rendering.
+ *   5. Connects to background.js via chrome.runtime.sendMessage when running as
+ *      a Chrome extension, or switches to interactive preview mode on the web.
+ *
+ * PROJECT MAP & CALL FLOW:
+ *   Loaded by: index.html (<script src="./src/app.js"></script>)
+ *   Uses:      src/detector.js  -> window.PhishGuardDetector.analyzeUrl(...)
+ *   Talks to:  background.js    -> PHISHGUARD_GET_TAB_STATUS,
+ *                                  PHISHGUARD_REANALYZE_URL,
+ *                                  PHISHGUARD_BACK_TO_SAFETY,
+ *                                  PHISHGUARD_DISMISS_WARNING,
+ *                                  PHISHGUARD_REENABLE_PROTECTION,
+ *                                  PHISHGUARD_MANUAL_SCAN
+ *
+ *   Boot Flow:
+ *     DOMContentLoaded -> initElements() -> setupEventListeners()
+ *       ├── Chrome Extension -> loadExtensionState() (?mode=scanner|warning|status|popup)
+ *       └── Web Preview      -> loadStandalonePreviewState() (interactive toggle + scanner)
+ * ============================================================================
  */
-
 (function () {
   'use strict';
+
+  // Apply popup sizing/hydration classes early (MV3 forbids inline <script> in HTML)
+  try {
+    const bootParams = new URLSearchParams(window.location.search);
+    if (bootParams.get('mode') === 'popup' && document.documentElement) {
+      document.documentElement.classList.add('pg-popup', 'pg-hydrating');
+    }
+  } catch (_) {
+    // Ignore malformed query string
+  }
+
+  // ==========================================================================
+  // SECTION 1: CONSTANTS, ICONS & SHARED THEME CONFIGURATION
+  // ==========================================================================
 
   const STATES = {
     SAFE: 'safe',
     PHISHING: 'phishing',
     NEUTRAL: 'neutral',
+  };
+
+  const VALID_OUTCOMES = new Set(['SAFE', 'SUSPICIOUS', 'PHISHING', 'UNVERIFIED']);
+
+  const DEFAULT_PREVIEW_URLS = {
+    [STATES.PHISHING]: 'https://account-verify-portal.top/login',
+    [STATES.SAFE]: 'https://www.example.com',
   };
 
   const ICONS = {
@@ -28,9 +80,12 @@
         <circle cx="12" cy="7.5" r="1.15" fill="#cbd5e1"/>
       </svg>
     `,
-    statusSafe:
-      (window.PhishGuardTransitions && window.PhishGuardTransitions.SAFE_TICK_SVG) ||
-      '<svg class="status-icon status-icon-safe" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path class="pg-safe-circle" d="M 12 3 a 9 9 0 1 1 0 18 a 9 9 0 1 1 0 -18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path class="pg-safe-check" d="M 8.85 12.15 L 10.95 14.25 L 15.15 9.75" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+    statusSafe: `
+      <svg class="status-icon status-icon-safe" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <path class="pg-safe-circle" d="M 12 3 a 9 9 0 1 1 0 18 a 9 9 0 1 1 0 -18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+        <path class="pg-safe-check" d="M 8.85 12.15 L 10.95 14.25 L 15.15 9.75" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/>
+      </svg>
+    `,
     checkDanger: `
       <svg class="check-icon check-icon-danger" viewBox="0 0 24 24" aria-hidden="true">
         <circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="2"/>
@@ -43,11 +98,6 @@
         <path d="M5 13l4 4L19 7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
       </svg>
     `,
-  };
-
-  const DEFAULT_PREVIEW_URLS = {
-    [STATES.PHISHING]: 'https://account-verify-portal.top/login',
-    [STATES.SAFE]: 'https://www.example.com',
   };
 
   const STATE_THEME = {
@@ -77,8 +127,11 @@
     },
   };
 
+  // Application state
   let currentState = STATES.NEUTRAL;
   let currentDetectionResult = null;
+  let currentScannerResult = null;
+  let lastScannedUrl = '';
   let activeTabId = null;
   let activeTargetUrl = '';
   let isWarningPageMode = false;
@@ -88,13 +141,84 @@
   let activeInterface = 'status'; // 'status' | 'confirmation' | 'scanner'
   let hasHydratedInitialState = false;
   let lastVisualSignature = '';
-  let lastThemeTone = 'neutral'; // 'safe' | 'suspicious' | 'phishing' | 'neutral'
+  let lastThemeTone = 'neutral';
 
-  const elements = {};
+  const el = {};
 
-  function getTransitions() {
-    return window.PhishGuardTransitions || null;
+  function initElements() {
+    el.body = document.body;
+    el.panel = document.querySelector('.extension-panel');
+    el.panelAccentWash = document.getElementById('panelAccentWash');
+    el.panelStage = document.getElementById('panelStage');
+    el.bgVideo = document.getElementById('bgVideo');
+    el.bgVideoSafe = document.getElementById('bgVideoSafe');
+    el.panelBgVideo = document.getElementById('panelBgVideo');
+    el.panelBgVideoSafe = document.getElementById('panelBgVideoSafe');
+    el.headerSubtitle = document.getElementById('headerSubtitle');
+    el.statusHeaderControls = document.getElementById('statusHeaderControls');
+    el.scannerHeaderControls = document.getElementById('scannerHeaderControls');
+    el.panelFooterText = document.getElementById('panelFooterText');
+
+    // Status view elements
+    el.panelBody = document.getElementById('panelBody');
+    el.urlField = document.getElementById('currentUrlField');
+    el.statusSection = document.getElementById('statusSection');
+    el.statusIconWrapper = document.getElementById('statusIconWrapper');
+    el.statusTitle = document.getElementById('statusTitle');
+    el.statusDetail = document.getElementById('statusDetail');
+    el.riskLevel = document.getElementById('riskLevel');
+    el.detectedDomainField = document.getElementById('detectedDomainField');
+    el.impersonatedBrandItem = document.getElementById('impersonatedBrandItem');
+    el.impersonatedBrandField = document.getElementById('impersonatedBrandField');
+    el.checksHeading = document.getElementById('checksHeading');
+    el.checksList = document.getElementById('checksList');
+    el.recBody = document.getElementById('recBody');
+    el.actionSection = document.getElementById('actionSection');
+    el.avoidBtn = document.getElementById('avoidBtn');
+    el.closeBtn = document.getElementById('closeBtn');
+
+    // Header buttons
+    el.openScannerBtn = document.getElementById('openScannerBtn');
+    el.btnStatePhishing = document.getElementById('btnStatePhishing');
+    el.btnStateSafe = document.getElementById('btnStateSafe');
+    el.settingsIcon = document.getElementById('settingsIcon');
+    el.openInTabBtn = document.getElementById('openInTabBtn');
+    el.backToTabBtn = document.getElementById('backToTabBtn');
+
+    // Confirmation view elements
+    el.confirmationView = document.getElementById('confirmationView');
+    el.btnBackToSafety = document.getElementById('btnBackToSafety');
+    el.btnDismissAnyway = document.getElementById('btnDismissAnyway');
+
+    // Manual Scanner view elements
+    el.scannerView = document.getElementById('scannerView');
+    el.scannerForm = document.getElementById('scannerForm');
+    el.scannerUrlInput = document.getElementById('scannerUrlInput');
+    el.scanUrlBtn = document.getElementById('scanUrlBtn');
+    el.clearScannerBtn = document.getElementById('clearScannerBtn');
+    el.scannerError = document.getElementById('scannerValidationError');
+    el.scannerOutputStage = document.getElementById('scannerOutputStage');
+    el.scannerLoading = document.getElementById('scannerLoadingState');
+    el.scannerEmptyHint = document.getElementById('scannerEmptyHint');
+    el.scannerResults = document.getElementById('scannerResults');
+    el.scannerVerdictCard = document.getElementById('scannerVerdictCard');
+    el.scannerIconWrapper = document.getElementById('scannerStatusIconWrapper');
+    el.classificationBadge = document.getElementById('classificationBadge');
+    el.scannerVerdictTitle = document.getElementById('scannerVerdictTitle');
+    el.scannerVerdictDesc = document.getElementById('scannerVerdictExplanation');
+    el.detectedUrlDisplay = document.getElementById('detectedUrlDisplay');
+    el.detectedDomainDisplay = document.getElementById('detectedDomainDisplay');
+    el.impersonatedBrandRow = document.getElementById('impersonatedBrandRow');
+    el.impersonatedBrandDisplay = document.getElementById('impersonatedBrandDisplay');
+    el.scannerRec = document.getElementById('scannerRecommendation');
+    el.scannerReasonsHeading = document.getElementById('scannerReasonsHeading');
+    el.reasonsList = document.getElementById('reasonsList');
+    el.featuresGrid = document.getElementById('suspiciousFeaturesList');
   }
+
+  // ==========================================================================
+  // SECTION 2: SIMPLE ANIMATION, VIDEO & EXTENSION MESSAGING HELPERS
+  // ==========================================================================
 
   function isExtensionRuntime() {
     return typeof chrome !== 'undefined' && Boolean(chrome.runtime && chrome.runtime.id);
@@ -104,181 +228,193 @@
     return !isPopupMode && (isWarningPageMode || isFullTabStatusMode);
   }
 
-  function initElements() {
-    elements.body = document.body;
-    elements.panel = document.querySelector('.extension-panel');
-    elements.panelAccentWash = document.getElementById('panelAccentWash');
-    elements.panelStage = document.getElementById('panelStage');
-    elements.bgVideo = document.getElementById('bgVideo');
-    elements.bgVideoSafe = document.getElementById('bgVideoSafe');
-    elements.panelBgVideo = document.getElementById('panelBgVideo');
-    elements.panelBgVideoSafe = document.getElementById('panelBgVideoSafe');
-    elements.headerSubtitle = document.getElementById('headerSubtitle');
-    elements.statusHeaderControls = document.getElementById('statusHeaderControls');
-    elements.scannerHeaderControls = document.getElementById('scannerHeaderControls');
-    elements.panelFooterText = document.getElementById('panelFooterText');
-    elements.urlField = document.getElementById('currentUrlField');
-    elements.statusSection = document.getElementById('statusSection');
-    elements.statusIconWrapper = document.getElementById('statusIconWrapper');
-    elements.statusTitle = document.getElementById('statusTitle');
-    elements.statusDetail = document.getElementById('statusDetail');
-    elements.riskLevel = document.getElementById('riskLevel');
-    elements.detectedDomainField = document.getElementById('detectedDomainField');
-    elements.impersonatedBrandItem = document.getElementById('impersonatedBrandItem');
-    elements.impersonatedBrandField = document.getElementById('impersonatedBrandField');
-    elements.checksHeading = document.getElementById('checksHeading');
-    elements.checksList = document.getElementById('checksList');
-    elements.recBody = document.getElementById('recBody');
-    elements.actionSection = document.getElementById('actionSection');
-    elements.panelBody = document.getElementById('panelBody');
-    elements.confirmationView = document.getElementById('confirmationView');
-    elements.scannerView = document.getElementById('scannerView');
-    elements.scannerUrlInput = document.getElementById('scannerUrlInput');
-    elements.btnBackToSafety = document.getElementById('btnBackToSafety');
-    elements.btnDismissAnyway = document.getElementById('btnDismissAnyway');
-    elements.btnStatePhishing = document.getElementById('btnStatePhishing');
-    elements.btnStateSafe = document.getElementById('btnStateSafe');
-    elements.avoidBtn = document.getElementById('avoidBtn');
-    elements.closeBtn = document.getElementById('closeBtn');
-    elements.settingsIcon = document.getElementById('settingsIcon');
-    elements.openScannerBtn = document.getElementById('openScannerBtn');
-  }
-
-  function playVideo(videoEl) {
-    const transitions = getTransitions();
-    if (transitions) {
-      transitions.playVideo(videoEl);
-      return;
-    }
-    if (!videoEl) return;
-    videoEl.muted = true;
-    videoEl.defaultMuted = true;
-    const playPromise = videoEl.play();
-    if (playPromise !== undefined) {
-      playPromise.catch(function () {
-        // Autoplay restriction handled silently
-      });
-    }
-  }
-
-  function switchVideo(videoEl, newSrc) {
-    if (!videoEl) return;
-    // Dual preloaded video layers crossfade smoothly in CSS without calling .load()
-    if (elements.bgVideoSafe && (videoEl === elements.bgVideo || videoEl === elements.panelBgVideo)) {
-      playVideo(videoEl);
-      playVideo(videoEl === elements.bgVideo ? elements.bgVideoSafe : elements.panelBgVideoSafe);
-      return;
-    }
-    const currentSrc = videoEl.getAttribute('src') || '';
-    if (currentSrc !== newSrc) {
-      videoEl.setAttribute('src', newSrc);
-      const sourceEl = videoEl.querySelector('source');
-      if (sourceEl) {
-        sourceEl.setAttribute('src', newSrc);
-      }
-      videoEl.load();
-      playVideo(videoEl);
-    } else {
-      playVideo(videoEl);
-    }
-  }
-
-  function removeExistingAlertBanner() {
-    if (!elements.panel) return;
-    const existing = elements.panel.querySelectorAll('.safety-alert-banner');
-    existing.forEach(function (node) {
-      node.remove();
-    });
-  }
-
-  function renderCheckItems(checks) {
-    if (!elements.checksList) return;
-    elements.checksList.textContent = '';
-
-    const items = Array.isArray(checks) ? checks : [];
-    items.forEach(function (item) {
-      const itemType = item.type === 'danger' ? 'danger' : 'passed';
-
-      const li = document.createElement('li');
-      li.className = `check-item check-item-${itemType}`;
-
-      const leftDiv = document.createElement('div');
-      leftDiv.className = 'check-left';
-      leftDiv.innerHTML = itemType === 'danger' ? ICONS.checkDanger : ICONS.checkPassed;
-
-      const nameSpan = document.createElement('span');
-      nameSpan.className = 'check-name';
-      nameSpan.textContent = item.name || '';
-      leftDiv.appendChild(nameSpan);
-
-      const statusSpan = document.createElement('span');
-      statusSpan.className = `check-status status-badge-${itemType}`;
-      statusSpan.textContent = item.status || (itemType === 'danger' ? 'Flagged' : 'Passed');
-
-      li.appendChild(leftDiv);
-      li.appendChild(statusSpan);
-      elements.checksList.appendChild(li);
-    });
-  }
-
-  const VALID_OUTCOMES = new Set(['SAFE', 'SUSPICIOUS', 'PHISHING', 'UNVERIFIED']);
-
-  function isExemptInterfaceResult(result) {
-    return Boolean(
-      result &&
-        typeof result === 'object' &&
-        (result.exempt ||
-          result.isInternalBrowserPage ||
-          result.classification === 'EXEMPT' ||
-          result.outcome === 'EXEMPT')
+  function prefersReducedMotion() {
+    return (
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches
     );
   }
 
-  function extractInterfaceClassification(result) {
-    if (!result || typeof result !== 'object') {
-      return 'UNVERIFIED';
+  function playVideo(videoEl) {
+    if (!videoEl) return;
+    videoEl.muted = true;
+    videoEl.defaultMuted = true;
+    try {
+      const p = videoEl.play();
+      if (p && typeof p.catch === 'function') p.catch(function () {});
+    } catch (_) {
+      // Autoplay restrictions handled silently
     }
-    if (isExemptInterfaceResult(result)) {
+  }
+
+  function playAllVideos() {
+    document.querySelectorAll('.bg-video, .panel-background-video').forEach(playVideo);
+  }
+
+  function triggerAccentWash(tone) {
+    if (!el.panelAccentWash || prefersReducedMotion()) return;
+    const wash = el.panelAccentWash;
+    wash.classList.remove('is-animating', 'tone-safe', 'tone-suspicious', 'tone-phishing', 'tone-neutral');
+    void wash.offsetWidth;
+    wash.classList.add(`tone-${tone || 'safe'}`, 'is-animating');
+    clearTimeout(wash._washTimer);
+    wash._washTimer = setTimeout(function () {
+      wash.classList.remove('is-animating');
+    }, 390);
+  }
+
+  function pulseElement(target, className, durationMs) {
+    if (!target || prefersReducedMotion()) return;
+    target.classList.remove(className);
+    void target.offsetWidth;
+    target.classList.add(className);
+    clearTimeout(target._pulseTimer);
+    target._pulseTimer = setTimeout(function () {
+      target.classList.remove(className);
+    }, (durationMs || 260) + 30);
+  }
+
+  /** Smoothly swaps views inside a stage container without page reloads. */
+  function switchStageView(stageEl, fromView, toView, options) {
+    const opts = options || {};
+    const displayMode = opts.displayMode || 'flex';
+    const skipAnim = Boolean(opts.skipAnimation) || prefersReducedMotion();
+
+    if (!stageEl || !toView) {
+      if (opts.onBeforeSwap) opts.onBeforeSwap();
+      return;
+    }
+
+    // Cancel pending hide timers on this stage
+    clearTimeout(stageEl._leaveTimer);
+    clearTimeout(stageEl._enterTimer);
+    Array.from(stageEl.children).forEach(function (child) {
+      child.classList.remove('panel-view-entering', 'panel-view-leaving');
+      if (child !== toView && child !== fromView) {
+        child.style.display = 'none';
+        child.setAttribute('aria-hidden', 'true');
+      }
+    });
+
+    if (opts.onBeforeSwap) opts.onBeforeSwap();
+
+    toView.style.display = displayMode;
+    toView.setAttribute('aria-hidden', 'false');
+
+    if (skipAnim) {
+      if (fromView && fromView !== toView) {
+        fromView.style.display = 'none';
+        fromView.setAttribute('aria-hidden', 'true');
+      }
+      return;
+    }
+
+    if (fromView && fromView !== toView) {
+      fromView.setAttribute('aria-hidden', 'true');
+      void fromView.offsetWidth;
+      fromView.classList.add('panel-view-leaving');
+      stageEl._leaveTimer = setTimeout(function () {
+        fromView.classList.remove('panel-view-leaving');
+        fromView.style.display = 'none';
+      }, 250);
+    }
+
+    void toView.offsetWidth;
+    toView.classList.add('panel-view-entering');
+    stageEl._enterTimer = setTimeout(function () {
+      toView.classList.remove('panel-view-entering');
+    }, 340);
+  }
+
+  function sendRuntimeMessage(payload) {
+    return new Promise(function (resolve) {
+      if (!isExtensionRuntime()) {
+        resolve(null);
+        return;
+      }
+      try {
+        chrome.runtime.sendMessage(payload, function (response) {
+          resolve(chrome.runtime.lastError ? null : response || null);
+        });
+      } catch (_) {
+        resolve(null);
+      }
+    });
+  }
+
+  function queryActiveTab() {
+    return new Promise(function (resolve) {
+      if (!isExtensionRuntime() || !chrome.tabs || !chrome.tabs.query) {
+        resolve(null);
+        return;
+      }
+      chrome.tabs.query({ active: true, currentWindow: true }, function (tabs) {
+        resolve(!chrome.runtime.lastError && tabs && tabs.length ? tabs[0] : null);
+      });
+    });
+  }
+
+  function getTabById(tabId) {
+    return new Promise(function (resolve) {
+      if (!isExtensionRuntime() || typeof tabId !== 'number' || !chrome.tabs || !chrome.tabs.get) {
+        resolve(null);
+        return;
+      }
+      try {
+        chrome.tabs.get(tabId, function (tab) {
+          resolve(!chrome.runtime.lastError && tab ? tab : null);
+        });
+      } catch (_) {
+        resolve(null);
+      }
+    });
+  }
+
+  function isOwnExtensionUrl(urlStr) {
+    if (!urlStr) return false;
+    const lower = String(urlStr).trim().toLowerCase();
+    if (lower.startsWith('chrome-extension://')) return true;
+    if (isExtensionRuntime() && chrome.runtime.getURL) {
+      const extRoot = chrome.runtime.getURL('').toLowerCase();
+      return Boolean(extRoot && lower.startsWith(extRoot));
+    }
+    return false;
+  }
+
+  function extractOutcome(result) {
+    if (!result || typeof result !== 'object') return 'UNVERIFIED';
+    if (result.exempt || result.isInternalBrowserPage || result.classification === 'EXEMPT' || result.outcome === 'EXEMPT') {
       return 'EXEMPT';
     }
-    const rawOutcome = typeof result.outcome === 'string' ? result.outcome : result.classification;
-    if (typeof rawOutcome === 'string' && VALID_OUTCOMES.has(rawOutcome)) {
-      return rawOutcome;
-    }
-    if (result.riskLevel === 'Safe' && (!rawOutcome || rawOutcome === 'Safe' || rawOutcome === 'safe')) {
-      return 'SAFE';
-    }
-    if (result.classification === 'phishing' || result.riskLevel === 'High Risk') {
-      return 'PHISHING';
-    }
-    if (
-      result.classification === 'suspicious' ||
-      result.riskLevel === 'Suspicious' ||
-      result.riskLevel === 'Medium Risk'
-    ) {
-      return 'SUSPICIOUS';
-    }
+    const raw = typeof result.outcome === 'string' ? result.outcome : result.classification;
+    if (VALID_OUTCOMES.has(raw)) return raw;
+    if (result.riskLevel === 'Safe') return 'SAFE';
+    if (result.classification === 'phishing' || result.riskLevel === 'High Risk') return 'PHISHING';
+    if (result.classification === 'suspicious' || result.riskLevel === 'Suspicious') return 'SUSPICIOUS';
     return 'UNVERIFIED';
   }
 
-  function resolveInterfaceState(result) {
-    const outcome = extractInterfaceClassification(result);
-    if (outcome === 'SAFE') {
-      return STATES.SAFE;
-    }
-    if (outcome === 'EXEMPT') {
-      return STATES.NEUTRAL;
-    }
+  function resolveUiState(result) {
+    const outcome = extractOutcome(result);
+    if (outcome === 'SAFE') return STATES.SAFE;
+    if (outcome === 'EXEMPT') return STATES.NEUTRAL;
     return STATES.PHISHING;
   }
 
-  function buildInvalidWarningResult(reason) {
+  function getToneForOutcome(outcome) {
+    if (outcome === 'SAFE') return 'safe';
+    if (outcome === 'EXEMPT') return 'neutral';
+    if (outcome === 'SUSPICIOUS' || outcome === 'UNVERIFIED') return 'suspicious';
+    return 'phishing';
+  }
+
+  function buildUnverifiedResult(url, reason) {
     return {
       supported: false,
       valid: false,
       verificationFailed: true,
-      url: activeTargetUrl || '',
-      displayUrl: activeTargetUrl || 'Unverified URL',
+      url: url || '',
+      displayUrl: url || 'Unverified URL',
       detectedDomain: '—',
       impersonatedBrand: null,
       uiState: STATES.PHISHING,
@@ -290,7 +426,7 @@
       statusTitle: 'Unable to Verify URL',
       statusDetail:
         reason ||
-        'URL verification could not be completed due to a technical failure or insufficient analysis data. PhishGuard cannot confirm whether this site is safe or phishing.',
+        'URL verification could not be completed. PhishGuard cannot confirm whether this site is safe or phishing.',
       checksHeading: 'Verification details',
       checks: [
         { name: 'URL verification', status: 'Failed', type: 'passed' },
@@ -298,166 +434,124 @@
       ],
       recommendation:
         'Verification failed before analysis could complete. Confirm the website destination independently before sharing sensitive details.',
+      indicators: [],
     };
   }
 
-  function getToneForResult(result) {
-    const outcome = extractInterfaceClassification(result);
-    if (outcome === 'SAFE') return 'safe';
-    if (outcome === 'EXEMPT') return 'neutral';
-    if (outcome === 'SUSPICIOUS' || outcome === 'UNVERIFIED') return 'suspicious';
-    return 'phishing';
+  function applyBodyAndPanelClasses(uiState, isMedium) {
+    [el.body, el.panel].forEach(function (node) {
+      if (!node) return;
+      node.classList.toggle('state-neutral', uiState === STATES.NEUTRAL);
+      node.classList.toggle('state-safe', uiState === STATES.SAFE);
+      node.classList.toggle('state-phishing', uiState === STATES.PHISHING);
+      node.classList.toggle('state-medium', Boolean(isMedium));
+    });
   }
 
-  function setChromeFooterAndControls(mode, animateControls) {
-    const transitions = getTransitions();
-    const isScanner = mode === 'scanner';
+  // ==========================================================================
+  // SECTION 3: STATUS VIEW, CONFIRMATION DIALOG & EXTENSION ACTIONS
+  // ==========================================================================
 
-    if (elements.statusHeaderControls) {
-      elements.statusHeaderControls.style.display = isScanner ? 'none' : 'flex';
-      if (!isScanner && animateControls && transitions) {
-        transitions.pulseElement(elements.statusHeaderControls, 'controls-entering');
-      }
+  function setChromeHeaderAndFooter(mode, animateControls) {
+    const isScanner = mode === 'scanner';
+    if (el.statusHeaderControls) {
+      el.statusHeaderControls.style.display = isScanner ? 'none' : 'flex';
+      if (!isScanner && animateControls) pulseElement(el.statusHeaderControls, 'controls-entering');
     }
-    if (elements.scannerHeaderControls) {
-      elements.scannerHeaderControls.style.display = isScanner ? 'flex' : 'none';
-      if (isScanner && animateControls && transitions) {
-        transitions.pulseElement(elements.scannerHeaderControls, 'controls-entering');
-      }
+    if (el.scannerHeaderControls) {
+      el.scannerHeaderControls.style.display = isScanner ? 'flex' : 'none';
+      if (isScanner && animateControls) pulseElement(el.scannerHeaderControls, 'controls-entering');
     }
-    if (elements.panelFooterText) {
-      elements.panelFooterText.textContent = isScanner
+    if (el.panelFooterText) {
+      el.panelFooterText.textContent = isScanner
         ? 'PhishGuard • Manual URL Inspection (No network requests sent to scanned URLs)'
         : 'PhishGuard • URL Security';
     }
   }
 
-  function setToggleButtonState(btnEl, isVisible) {
-    if (!btnEl) return;
-    if (isVisible) {
-      btnEl.hidden = false;
-      btnEl.disabled = false;
-      if (typeof btnEl.removeAttribute === 'function') {
-        btnEl.removeAttribute('hidden');
-        btnEl.removeAttribute('disabled');
-      }
-      if (typeof btnEl.setAttribute === 'function') {
-        btnEl.setAttribute('aria-hidden', 'false');
-      }
-      btnEl.tabIndex = 0;
-      if (btnEl.style) btnEl.style.display = 'inline-flex';
-      if (btnEl.classList) btnEl.classList.add('active');
-    } else {
-      btnEl.hidden = true;
-      btnEl.disabled = true;
-      if (typeof btnEl.setAttribute === 'function') {
-        btnEl.setAttribute('hidden', '');
-        btnEl.setAttribute('disabled', '');
-        btnEl.setAttribute('aria-hidden', 'true');
-      }
-      btnEl.tabIndex = -1;
-      if (btnEl.style) btnEl.style.display = 'none';
-      if (btnEl.classList) btnEl.classList.remove('active');
-    }
+  function setToggleButtonState(btn, isVisible) {
+    if (!btn) return;
+    btn.hidden = !isVisible;
+    btn.disabled = !isVisible;
+    btn.setAttribute('aria-hidden', isVisible ? 'false' : 'true');
+    btn.tabIndex = isVisible ? 0 : -1;
+    btn.style.display = isVisible ? 'inline-flex' : 'none';
+    btn.classList.toggle('active', isVisible);
   }
 
-  function syncStateToggleButtons(resultOrClass, resolvedUiState) {
-    const resolvedState =
-      resolvedUiState !== undefined
-        ? resolvedUiState
-        : resultOrClass === 'SAFE' || resultOrClass === 'Safe'
-          ? STATES.SAFE
-          : resultOrClass === 'EXEMPT'
-            ? STATES.NEUTRAL
-            : resultOrClass && typeof resultOrClass === 'object'
-              ? resolveInterfaceState(resultOrClass)
-              : STATES.PHISHING;
+  function renderCheckList(listEl, items, defaultDanger) {
+    if (!listEl) return;
+    listEl.textContent = '';
+    (Array.isArray(items) ? items : []).forEach(function (item) {
+      const isDanger = item.type ? item.type === 'danger' : Boolean(defaultDanger);
+      const li = document.createElement('li');
+      li.className = `check-item check-item-${isDanger ? 'danger' : 'passed'}`;
 
-    if (resolvedState === STATES.NEUTRAL) {
-      setToggleButtonState(elements.btnStatePhishing, false);
-      setToggleButtonState(elements.btnStateSafe, false);
-      return;
-    }
+      const left = document.createElement('div');
+      left.className = 'check-left';
+      left.innerHTML = isDanger ? ICONS.checkDanger : ICONS.checkPassed;
 
-    const isSafe = resolvedState === STATES.SAFE;
-    setToggleButtonState(elements.btnStatePhishing, !isSafe);
-    setToggleButtonState(elements.btnStateSafe, isSafe);
+      const labelSpan = document.createElement('span');
+      labelSpan.className = 'check-name';
+      labelSpan.textContent = item.label || item.name || '';
+      left.appendChild(labelSpan);
+
+      const badge = document.createElement('span');
+      badge.className = `check-status status-badge-${isDanger ? 'danger' : 'passed'}`;
+      badge.textContent = item.status || item.statusText || (isDanger ? 'Flagged' : 'Passed');
+
+      li.appendChild(left);
+      li.appendChild(badge);
+      listEl.appendChild(li);
+    });
+  }
+
+  function removeExistingAlertBanner() {
+    if (!el.panel) return;
+    el.panel.querySelectorAll('.safety-alert-banner').forEach(function (node) {
+      node.remove();
+    });
   }
 
   function writeStatusDom(inputResult, opts) {
-    const result =
-      inputResult && typeof inputResult === 'object' ? inputResult : buildInvalidWarningResult();
-    const outcome = extractInterfaceClassification(result);
-    const targetState =
-      outcome === 'SAFE' ? STATES.SAFE : outcome === 'EXEMPT' ? STATES.NEUTRAL : STATES.PHISHING;
+    const result = inputResult && typeof inputResult === 'object'
+      ? inputResult
+      : buildUnverifiedResult(activeTargetUrl);
+    const outcome = extractOutcome(result);
+    const targetState = resolveUiState(result);
     const theme = STATE_THEME[targetState];
-    const isMedium =
-      targetState === STATES.PHISHING && (outcome === 'SUSPICIOUS' || outcome === 'UNVERIFIED');
-    const nextTone = getToneForResult(result);
-    const toneChanged = nextTone !== lastThemeTone;
-    const prevSubtitle = elements.headerSubtitle ? elements.headerSubtitle.textContent : '';
+    const isMedium = targetState === STATES.PHISHING && (outcome === 'SUSPICIOUS' || outcome === 'UNVERIFIED');
+    const nextTone = getToneForOutcome(outcome);
+    const prevSubtitle = el.headerSubtitle ? el.headerSubtitle.textContent : '';
 
     currentState = targetState;
     isDismissedForTab = Boolean(opts && opts.dismissed);
 
-    // 1. Document title
-    if (outcome === 'EXEMPT') {
-      document.title = theme.pageTitle;
-    } else if (outcome === 'UNVERIFIED') {
-      document.title = 'PhishGuard – Verification Failed';
-    } else if (targetState === STATES.PHISHING && outcome === 'SUSPICIOUS') {
-      document.title = 'PhishGuard – Suspicious URL';
-    } else {
-      document.title = theme.pageTitle;
-    }
+    document.title =
+      outcome === 'UNVERIFIED'
+        ? 'PhishGuard – Verification Failed'
+        : targetState === STATES.PHISHING && outcome === 'SUSPICIOUS'
+          ? 'PhishGuard – Suspicious URL'
+          : theme.pageTitle;
 
-    // 2. State classes on body, panel, and mutually exclusive Safe/Phishing indicator buttons
+    applyBodyAndPanelClasses(targetState, isMedium);
+
     if (targetState === STATES.NEUTRAL) {
-      if (elements.body && elements.body.classList) {
-        elements.body.classList.add('state-neutral');
-        elements.body.classList.remove('state-safe', 'state-phishing', 'state-medium');
-      }
-      if (elements.panel && elements.panel.classList) {
-        elements.panel.classList.add('state-neutral');
-        elements.panel.classList.remove('state-safe', 'state-phishing', 'state-medium');
-      }
-    } else if (targetState === STATES.PHISHING) {
-      if (elements.body && elements.body.classList) {
-        elements.body.classList.remove('state-neutral');
-        elements.body.classList.add('state-phishing');
-        elements.body.classList.remove('state-safe');
-        elements.body.classList.toggle('state-medium', isMedium);
-      }
-      if (elements.panel && elements.panel.classList) {
-        elements.panel.classList.remove('state-neutral');
-        elements.panel.classList.add('state-phishing');
-        elements.panel.classList.remove('state-safe');
-        elements.panel.classList.toggle('state-medium', isMedium);
-      }
+      setToggleButtonState(el.btnStatePhishing, false);
+      setToggleButtonState(el.btnStateSafe, false);
     } else {
-      if (elements.body && elements.body.classList) {
-        elements.body.classList.add('state-safe');
-        elements.body.classList.remove('state-neutral', 'state-phishing', 'state-medium');
-      }
-      if (elements.panel && elements.panel.classList) {
-        elements.panel.classList.add('state-safe');
-        elements.panel.classList.remove('state-neutral', 'state-phishing', 'state-medium');
-      }
+      const isSafe = targetState === STATES.SAFE;
+      setToggleButtonState(el.btnStatePhishing, !isSafe);
+      setToggleButtonState(el.btnStateSafe, isSafe);
     }
-    syncStateToggleButtons(result, targetState);
 
-    if (opts && opts.animateAccent && toneChanged && getTransitions()) {
-      getTransitions().triggerAccentWash(elements.panelAccentWash, nextTone);
+    if (opts && opts.animateAccent && nextTone !== lastThemeTone) {
+      triggerAccentWash(nextTone);
     }
     lastThemeTone = nextTone;
 
-    // 3. Background videos (crossfaded cleanly without flicker)
-    if (theme.bgVideoSrc && theme.panelBgVideoSrc) {
-      switchVideo(elements.bgVideo, theme.bgVideoSrc);
-      switchVideo(elements.panelBgVideo, theme.panelBgVideoSrc);
-    }
+    if (theme.bgVideoSrc) playAllVideos();
 
-    // 4. Header subtitle
     const nextSubtitle =
       result.headerSubtitle ||
       (targetState === STATES.SAFE
@@ -467,147 +561,88 @@
           : outcome === 'UNVERIFIED'
             ? '⚠️ Caution: Verification Failed'
             : '⚠️ Caution: Suspicious URL Patterns');
-    if (elements.headerSubtitle) {
-      elements.headerSubtitle.textContent = nextSubtitle;
-      if (opts && opts.animateHeader && nextSubtitle !== prevSubtitle && getTransitions()) {
-        getTransitions().pulseElement(elements.headerSubtitle, 'subtitle-entering');
+
+    if (el.headerSubtitle) {
+      el.headerSubtitle.textContent = nextSubtitle;
+      if (opts && opts.animateHeader && nextSubtitle !== prevSubtitle) {
+        pulseElement(el.headerSubtitle, 'subtitle-entering');
       }
     }
 
-    // 5. Current website URL
     const displayUrl = result.displayUrl || result.url || 'Unavailable';
-    if (elements.urlField) {
-      elements.urlField.textContent = displayUrl;
-      elements.urlField.setAttribute('title', displayUrl);
+    if (el.urlField) {
+      el.urlField.textContent = displayUrl;
+      el.urlField.setAttribute('title', displayUrl);
     }
 
-    // 6. Status section
-    if (elements.statusSection) {
-      elements.statusSection.className = `status-card ${theme.statusClass}`;
+    if (el.statusSection) {
+      el.statusSection.className = `status-card ${theme.statusClass}`;
     }
-    if (elements.statusIconWrapper) {
-      const iconSelector =
-        targetState === STATES.SAFE
-          ? '.status-icon-safe'
-          : targetState === STATES.NEUTRAL
-            ? '.status-icon-neutral'
-            : '.status-icon-warning';
-      const hasMatchingIcon =
-        typeof elements.statusIconWrapper.querySelector === 'function' &&
-        Boolean(elements.statusIconWrapper.querySelector(iconSelector));
-      if (!(opts && opts.preserveStatusIcon && hasMatchingIcon)) {
-        elements.statusIconWrapper.innerHTML = theme.statusIcon;
+    if (el.statusIconWrapper) {
+      const expectedSel =
+        targetState === STATES.SAFE ? '.status-icon-safe'
+          : targetState === STATES.NEUTRAL ? '.status-icon-neutral' : '.status-icon-warning';
+      if (!(opts && opts.preserveStatusIcon && el.statusIconWrapper.querySelector(expectedSel))) {
+        el.statusIconWrapper.innerHTML = theme.statusIcon;
       }
     }
-    if (elements.statusTitle) {
-      elements.statusTitle.textContent =
-        result.statusTitle ||
-        (targetState === STATES.SAFE
-          ? 'Website Appears Safe'
-          : outcome === 'EXEMPT'
-            ? 'Exempt Page (Not Scanned)'
-            : outcome === 'UNVERIFIED'
-              ? 'Unable to Verify URL'
-              : 'Suspicious URL Detected');
-    }
-    if (elements.statusDetail) {
-      elements.statusDetail.textContent =
-        result.statusDetail ||
-        (targetState === STATES.SAFE
-          ? 'Analysis completed cleanly with no meaningful phishing indicators detected.'
-          : outcome === 'EXEMPT'
-            ? 'This internal browser, extension, or local file URL is exempt from website phishing scanning.'
-            : outcome === 'UNVERIFIED'
-              ? 'URL verification failed due to a technical failure or insufficient analysis data. PhishGuard cannot confirm whether this site is safe or phishing.'
-              : 'Meaningful suspicious indicators were detected.');
+    if (el.statusTitle) el.statusTitle.textContent = result.statusTitle || 'Website Security Status';
+    if (el.statusDetail) el.statusDetail.textContent = result.statusDetail || '';
+
+    if (el.riskLevel) {
+      const badgeMap = {
+        SAFE: ['SAFE', 'risk-badge-low'],
+        EXEMPT: ['EXEMPT', 'risk-badge-neutral'],
+        PHISHING: ['HIGH RISK', 'risk-badge-high'],
+        SUSPICIOUS: ['SUSPICIOUS', 'risk-badge-medium'],
+      };
+      const [defaultBadge, badgeCls] = badgeMap[outcome] || ['UNVERIFIED', 'risk-badge-neutral'];
+      el.riskLevel.className = `risk-badge ${badgeCls}`;
+      el.riskLevel.textContent = result.riskBadge || defaultBadge;
     }
 
-    // 7. Qualitative Risk Classification & Domain Metadata (no numerical scores)
-    if (elements.riskLevel) {
-      elements.riskLevel.className = 'risk-badge';
-      if (outcome === 'SAFE') {
-        elements.riskLevel.textContent = result.riskBadge || 'SAFE';
-        elements.riskLevel.classList.add('risk-badge-low');
-      } else if (outcome === 'EXEMPT' || result.isInternalBrowserPage) {
-        elements.riskLevel.textContent = result.riskBadge || 'EXEMPT';
-        elements.riskLevel.classList.add('risk-badge-neutral');
-      } else if (outcome === 'PHISHING') {
-        elements.riskLevel.textContent = result.riskBadge || 'HIGH RISK';
-        elements.riskLevel.classList.add('risk-badge-high');
-      } else if (outcome === 'SUSPICIOUS') {
-        elements.riskLevel.textContent = result.riskBadge || 'SUSPICIOUS';
-        elements.riskLevel.classList.add('risk-badge-medium');
-      } else {
-        elements.riskLevel.textContent = result.riskBadge || 'UNVERIFIED';
-        elements.riskLevel.classList.add('risk-badge-neutral');
-      }
-    }
-
-    if (elements.detectedDomainField) {
+    if (el.detectedDomainField) {
       const dom = result.detectedDomain || result.hostname || result.domain || '—';
-      elements.detectedDomainField.textContent = dom;
-      elements.detectedDomainField.setAttribute('title', dom);
+      el.detectedDomainField.textContent = dom;
+      el.detectedDomainField.setAttribute('title', dom);
     }
 
-    if (elements.impersonatedBrandItem && elements.impersonatedBrandField) {
+    if (el.impersonatedBrandItem && el.impersonatedBrandField) {
       if (result.impersonatedBrand && result.impersonatedBrand.name) {
-        const b = result.impersonatedBrand;
-        elements.impersonatedBrandField.textContent = `${b.name} (${b.canonicalDomain})`;
-        elements.impersonatedBrandItem.style.display = 'flex';
+        el.impersonatedBrandField.textContent = `${result.impersonatedBrand.name} (${result.impersonatedBrand.canonicalDomain})`;
+        el.impersonatedBrandItem.style.display = 'flex';
       } else {
-        elements.impersonatedBrandField.textContent = '—';
-        elements.impersonatedBrandItem.style.display = 'none';
+        el.impersonatedBrandField.textContent = '—';
+        el.impersonatedBrandItem.style.display = 'none';
       }
     }
 
-    // 8. Checks / Reasons
-    if (elements.checksHeading) {
-      elements.checksHeading.textContent =
-        result.checksHeading ||
-        (targetState === STATES.SAFE
-          ? 'Security checks'
-          : targetState === STATES.NEUTRAL
-            ? 'Verification details'
-            : 'Detected reasons');
+    if (el.checksHeading) {
+      el.checksHeading.textContent =
+        result.checksHeading || (targetState === STATES.SAFE ? 'Security checks' : 'Detected reasons');
     }
-    renderCheckItems(result.checks);
+    renderCheckList(el.checksList, result.checks, false);
 
-    // 9. Recommendation
-    if (elements.recBody) {
-      elements.recBody.textContent = result.recommendation || '';
-    }
+    if (el.recBody) el.recBody.textContent = result.recommendation || '';
+    if (el.actionSection) el.actionSection.style.display = theme.showActions ? 'flex' : 'none';
 
-    // 10. Actions visibility
-    if (elements.actionSection) {
-      elements.actionSection.style.display = theme.showActions ? 'flex' : 'none';
-    }
-
-    // 11. If warning was already dismissed for this tab (opened via popup), show re-enable option
     if (isDismissedForTab && targetState === STATES.PHISHING) {
       showDismissedBanner();
     }
   }
 
   function applyDetectionResult(result, options) {
-    const resolvedResult =
-      result && typeof result === 'object' ? result : buildInvalidWarningResult();
+    const resolved = result && typeof result === 'object' ? result : buildUnverifiedResult(activeTargetUrl);
     const opts = options || {};
-    currentDetectionResult = resolvedResult;
+    currentDetectionResult = resolved;
 
-    const targetState = resolveInterfaceState(resolvedResult);
-    const clsSignature = extractInterfaceClassification(resolvedResult) || 'invalid';
-    const nextSignature = [
-      clsSignature,
-      targetState,
-      resolvedResult.displayUrl || resolvedResult.url || '',
-      Boolean(opts.dismissed),
-    ].join('::');
-
-    // Update cached tab data without disrupting user while inspecting a URL manually
     if (activeInterface === 'scanner' && !opts.exitScanner) {
       return;
     }
 
+    const outcome = extractOutcome(resolved);
+    const targetState = resolveUiState(resolved);
+    const nextSignature = `${outcome}::${targetState}::${resolved.displayUrl || resolved.url || ''}::${Boolean(opts.dismissed)}`;
     const comingFromOtherView = activeInterface !== 'status';
     const shouldPreserveIcon =
       !comingFromOtherView &&
@@ -617,76 +652,44 @@
       nextSignature === lastVisualSignature;
     const shouldAnimate =
       !opts.skipTransition &&
-      (comingFromOtherView ||
-        (hasHydratedInitialState && (opts.forceTransition || nextSignature !== lastVisualSignature)));
+      (comingFromOtherView || (hasHydratedInitialState && (opts.forceTransition || nextSignature !== lastVisualSignature)));
 
     const fromView =
-      activeInterface === 'scanner'
-        ? elements.scannerView
-        : activeInterface === 'confirmation'
-          ? elements.confirmationView
-          : elements.panelBody;
+      activeInterface === 'scanner' ? el.scannerView
+        : activeInterface === 'confirmation' ? el.confirmationView : el.panelBody;
 
-    const transitions = getTransitions();
-    if (transitions && elements.panelStage && elements.panelBody) {
-      transitions.switchStageView({
-        stageEl: elements.panelStage,
-        fromView: fromView,
-        toView: elements.panelBody,
-        cloneFrom: fromView === elements.panelBody,
-        skipAnimation: !shouldAnimate,
-        onBeforeSwap: function () {
-          removeExistingAlertBanner();
-          setChromeFooterAndControls('status', comingFromOtherView);
-          activeInterface = 'status';
-          writeStatusDom(resolvedResult, {
-            dismissed: opts.dismissed,
-            animateAccent: shouldAnimate,
-            animateHeader: shouldAnimate,
-            preserveStatusIcon: shouldPreserveIcon,
-          });
-        },
-      });
-    } else {
-      removeExistingAlertBanner();
-      if (elements.confirmationView) elements.confirmationView.style.display = 'none';
-      if (elements.scannerView) elements.scannerView.style.display = 'none';
-      if (elements.panelBody) elements.panelBody.style.display = 'flex';
-      setChromeFooterAndControls('status', false);
-      activeInterface = 'status';
-      writeStatusDom(resolvedResult, {
-        dismissed: opts.dismissed,
-        preserveStatusIcon: shouldPreserveIcon,
-      });
-    }
+    switchStageView(el.panelStage, fromView, el.panelBody, {
+      skipAnimation: !shouldAnimate,
+      onBeforeSwap: function () {
+        removeExistingAlertBanner();
+        setChromeHeaderAndFooter('status', comingFromOtherView);
+        activeInterface = 'status';
+        writeStatusDom(resolved, {
+          dismissed: opts.dismissed,
+          animateAccent: shouldAnimate,
+          animateHeader: shouldAnimate,
+          preserveStatusIcon: shouldPreserveIcon,
+        });
+      },
+    });
 
     hasHydratedInitialState = true;
     lastVisualSignature = nextSignature;
-    if (document.documentElement && document.documentElement.classList) {
-      document.documentElement.classList.remove('pg-hydrating');
-    }
-    if (elements.body && elements.body.classList && elements.body.classList.contains('pg-booting')) {
-      const clearBooting = function () {
-        if (elements.body && elements.body.classList) {
-          elements.body.classList.remove('pg-booting');
-        }
-      };
-      if (typeof window.requestAnimationFrame === 'function') {
-        window.requestAnimationFrame(function () {
-          window.requestAnimationFrame(clearBooting);
+    document.documentElement.classList.remove('pg-hydrating');
+    if (el.body && el.body.classList.contains('pg-booting')) {
+      requestAnimationFrame(function () {
+        requestAnimationFrame(function () {
+          el.body.classList.remove('pg-booting');
         });
-      } else {
-        setTimeout(clearBooting, 20);
-      }
+      });
     }
   }
 
   function setState(state, customUrl) {
     if (state !== STATES.SAFE && state !== STATES.PHISHING) return;
-    const targetUrl = customUrl || DEFAULT_PREVIEW_URLS[state];
+    const url = customUrl || DEFAULT_PREVIEW_URLS[state];
     if (window.PhishGuardDetector) {
-      const evaluated = window.PhishGuardDetector.analyzeUrl(targetUrl);
-      applyDetectionResult(evaluated, { exitScanner: true });
+      applyDetectionResult(window.PhishGuardDetector.analyzeUrl(url), { exitScanner: true });
     }
   }
 
@@ -694,234 +697,84 @@
     removeExistingAlertBanner();
     activeInterface = 'status';
     currentState = STATES.NEUTRAL;
-    setChromeFooterAndControls('status', false);
-    if (elements.body && elements.body.classList) {
-      elements.body.classList.add('state-neutral');
-      elements.body.classList.remove('state-phishing', 'state-safe', 'state-medium');
+    setChromeHeaderAndFooter('status', false);
+    applyBodyAndPanelClasses(STATES.NEUTRAL, false);
+    if (el.confirmationView) el.confirmationView.style.display = 'none';
+    if (el.scannerView) el.scannerView.style.display = 'none';
+    if (el.panelBody) el.panelBody.style.display = 'flex';
+    if (el.headerSubtitle) el.headerSubtitle.textContent = 'Analyzing current website...';
+    if (el.urlField) el.urlField.textContent = 'Checking active tab URL...';
+    if (el.statusSection) el.statusSection.className = 'status-card status-neutral';
+    if (el.statusIconWrapper) el.statusIconWrapper.innerHTML = ICONS.statusNeutral;
+    if (el.statusTitle) el.statusTitle.textContent = 'Checking Website Security';
+    if (el.statusDetail) el.statusDetail.textContent = 'Evaluating URL structure and risk indicators...';
+    if (el.riskLevel) {
+      el.riskLevel.className = 'risk-badge risk-badge-neutral';
+      el.riskLevel.textContent = 'CHECKING';
     }
-    if (elements.panel && elements.panel.classList) {
-      elements.panel.classList.add('state-neutral');
-      elements.panel.classList.remove('state-phishing', 'state-safe', 'state-medium');
-    }
-    if (elements.confirmationView) {
-      elements.confirmationView.style.display = 'none';
-      elements.confirmationView.setAttribute('aria-hidden', 'true');
-    }
-    if (elements.scannerView) {
-      elements.scannerView.style.display = 'none';
-      elements.scannerView.setAttribute('aria-hidden', 'true');
-    }
-    if (elements.panelBody) {
-      elements.panelBody.style.display = 'flex';
-      elements.panelBody.setAttribute('aria-hidden', 'false');
-    }
-    if (elements.headerSubtitle) {
-      elements.headerSubtitle.textContent = 'Analyzing current website...';
-    }
-    if (elements.urlField) {
-      elements.urlField.textContent = 'Checking active tab URL...';
-      elements.urlField.setAttribute('title', '');
-    }
-    if (elements.statusSection) {
-      elements.statusSection.className = 'status-card status-neutral';
-    }
-    if (elements.statusIconWrapper) {
-      elements.statusIconWrapper.innerHTML = ICONS.statusNeutral;
-    }
-    if (elements.statusTitle) {
-      elements.statusTitle.textContent = 'Checking Website Security';
-    }
-    if (elements.statusDetail) {
-      elements.statusDetail.textContent = 'Evaluating URL structure and risk indicators...';
-    }
-    if (elements.riskLevel) {
-      elements.riskLevel.className = 'risk-badge risk-badge-neutral';
-      elements.riskLevel.textContent = 'CHECKING';
-    }
-    if (elements.detectedDomainField) {
-      elements.detectedDomainField.textContent = '—';
-    }
-    if (elements.impersonatedBrandItem) {
-      elements.impersonatedBrandItem.style.display = 'none';
-    }
-    if (elements.checksHeading) {
-      elements.checksHeading.textContent = 'Security checks';
-    }
-    if (elements.checksList) {
-      elements.checksList.textContent = '';
-    }
-    if (elements.recBody) {
-      elements.recBody.textContent = 'Inspecting current destination before displaying classification details.';
-    }
-    if (elements.actionSection) {
-      elements.actionSection.style.display = 'none';
-    }
-    setToggleButtonState(elements.btnStatePhishing, false);
-    setToggleButtonState(elements.btnStateSafe, false);
+    if (el.detectedDomainField) el.detectedDomainField.textContent = '—';
+    if (el.impersonatedBrandItem) el.impersonatedBrandItem.style.display = 'none';
+    if (el.checksHeading) el.checksHeading.textContent = 'Security checks';
+    if (el.checksList) el.checksList.textContent = '';
+    if (el.recBody) el.recBody.textContent = 'Inspecting current destination before displaying classification details.';
+    if (el.actionSection) el.actionSection.style.display = 'none';
+    setToggleButtonState(el.btnStatePhishing, false);
+    setToggleButtonState(el.btnStateSafe, false);
   }
 
   function showConfirmation() {
-    if (!elements.confirmationView || !elements.panelBody) return;
-    if (activeInterface === 'confirmation') return;
-
-    const fromView = activeInterface === 'scanner' ? elements.scannerView : elements.panelBody;
-    const transitions = getTransitions();
-    if (transitions && elements.panelStage) {
-      transitions.switchStageView({
-        stageEl: elements.panelStage,
-        fromView: fromView,
-        toView: elements.confirmationView,
-        cloneFrom: false,
-        onBeforeSwap: function () {
-          activeInterface = 'confirmation';
-          setChromeFooterAndControls('confirmation', false);
-          if (elements.headerSubtitle) {
-            elements.headerSubtitle.textContent = '⚠️ Confirm: Dismiss Security Warning';
-            transitions.pulseElement(elements.headerSubtitle, 'subtitle-entering');
-          }
-        },
-      });
-    } else {
-      elements.panelBody.style.display = 'none';
-      elements.confirmationView.style.display = 'flex';
-      elements.confirmationView.setAttribute('aria-hidden', 'false');
-      activeInterface = 'confirmation';
-      if (elements.headerSubtitle) {
-        elements.headerSubtitle.textContent = '⚠️ Confirm: Dismiss Security Warning';
-      }
-    }
+    if (!el.confirmationView || !el.panelBody || activeInterface === 'confirmation') return;
+    const fromView = activeInterface === 'scanner' ? el.scannerView : el.panelBody;
+    switchStageView(el.panelStage, fromView, el.confirmationView, {
+      onBeforeSwap: function () {
+        activeInterface = 'confirmation';
+        setChromeHeaderAndFooter('confirmation', false);
+        if (el.headerSubtitle) {
+          el.headerSubtitle.textContent = '⚠️ Confirm: Dismiss Security Warning';
+          pulseElement(el.headerSubtitle, 'subtitle-entering');
+        }
+      },
+    });
   }
 
   function hideConfirmation() {
-    if (!elements.confirmationView || !elements.panelBody) return;
+    if (!el.confirmationView || !el.panelBody) return;
     if (activeInterface !== 'confirmation') {
-      elements.confirmationView.style.display = 'none';
-      elements.confirmationView.setAttribute('aria-hidden', 'true');
+      el.confirmationView.style.display = 'none';
+      el.confirmationView.setAttribute('aria-hidden', 'true');
       return;
     }
-
-    const transitions = getTransitions();
-    if (transitions && elements.panelStage) {
-      transitions.switchStageView({
-        stageEl: elements.panelStage,
-        fromView: elements.confirmationView,
-        toView: elements.panelBody,
-        cloneFrom: false,
-        onBeforeSwap: function () {
-          activeInterface = 'status';
-          setChromeFooterAndControls('status', false);
-          if (elements.headerSubtitle && currentDetectionResult) {
-            elements.headerSubtitle.textContent = currentDetectionResult.headerSubtitle || '';
-            transitions.pulseElement(elements.headerSubtitle, 'subtitle-entering');
-          }
-        },
-      });
-    } else {
-      elements.confirmationView.style.display = 'none';
-      elements.confirmationView.setAttribute('aria-hidden', 'true');
-      elements.panelBody.style.display = 'flex';
-      activeInterface = 'status';
-      if (elements.headerSubtitle && currentDetectionResult) {
-        elements.headerSubtitle.textContent = currentDetectionResult.headerSubtitle || '';
-      }
-    }
-  }
-
-  function openScanner() {
-    if (!elements.scannerView || !elements.panelStage) {
-      const target = isExtensionRuntime() ? './scanner.html?from=popup' : './scanner.html';
-      window.location.href = target;
-      return;
-    }
-    if (activeInterface === 'scanner') {
-      if (elements.scannerUrlInput) elements.scannerUrlInput.focus();
-      return;
-    }
-
-    const fromView = activeInterface === 'confirmation' ? elements.confirmationView : elements.panelBody;
-    const transitions = getTransitions();
-
-    const applyScannerActivation = function () {
-      removeExistingAlertBanner();
-      activeInterface = 'scanner';
-      setChromeFooterAndControls('scanner', true);
-      document.title = 'PhishGuard – Check a URL';
-      if (window.PhishGuardScanner && typeof window.PhishGuardScanner.onActivated === 'function') {
-        window.PhishGuardScanner.onActivated(lastThemeTone);
-      }
-      if (document.documentElement && document.documentElement.classList) {
-        document.documentElement.classList.remove('pg-hydrating');
-      }
-    };
-
-    if (transitions) {
-      transitions.switchStageView({
-        stageEl: elements.panelStage,
-        fromView: fromView,
-        toView: elements.scannerView,
-        cloneFrom: false,
-        onBeforeSwap: applyScannerActivation,
-      });
-    } else {
-      if (fromView) fromView.style.display = 'none';
-      applyScannerActivation();
-      elements.scannerView.style.display = 'flex';
-      elements.scannerView.setAttribute('aria-hidden', 'false');
-    }
-
-    if (elements.scannerUrlInput) {
-      elements.scannerUrlInput.focus();
-    }
-  }
-
-  function openTabStatus() {
-    if (activeInterface !== 'scanner') return;
-    if (currentDetectionResult) {
-      applyDetectionResult(currentDetectionResult, {
-        dismissed: isDismissedForTab,
-        exitScanner: true,
-        forceTransition: true,
-      });
-      return;
-    }
-    if (window.PhishGuardDetector) {
-      applyDetectionResult(
-        window.PhishGuardDetector.analyzeUrl(DEFAULT_PREVIEW_URLS[currentState] || ''),
-        { exitScanner: true, forceTransition: true }
-      );
-    }
-  }
-
-  function syncThemeTone(tone) {
-    lastThemeTone =
-      tone === 'phishing'
-        ? 'phishing'
-        : tone === 'suspicious'
-          ? 'suspicious'
-          : tone === 'neutral'
-            ? 'neutral'
-            : 'safe';
+    switchStageView(el.panelStage, el.confirmationView, el.panelBody, {
+      onBeforeSwap: function () {
+        activeInterface = 'status';
+        setChromeHeaderAndFooter('status', false);
+        if (el.headerSubtitle && currentDetectionResult) {
+          el.headerSubtitle.textContent = currentDetectionResult.headerSubtitle || '';
+          pulseElement(el.headerSubtitle, 'subtitle-entering');
+        }
+      },
+    });
   }
 
   function showNavigatingBanner() {
     removeExistingAlertBanner();
-    const alertBox = document.createElement('div');
-    alertBox.className = 'safety-alert-banner';
-    alertBox.innerHTML = `
+    const banner = document.createElement('div');
+    banner.className = 'safety-alert-banner';
+    banner.innerHTML = `
       <div class="alert-content">
         <strong>Navigating away to safety...</strong>
         <span>Closing unsafe page. Stay protected with PhishGuard.</span>
       </div>
     `;
-    elements.panel.appendChild(alertBox);
-    return alertBox;
+    el.panel.appendChild(banner);
+    return banner;
   }
 
   function showDismissedBanner() {
     removeExistingAlertBanner();
-    const alertBox = document.createElement('div');
-    alertBox.className = 'safety-alert-banner';
-    alertBox.innerHTML = `
+    const banner = document.createElement('div');
+    banner.className = 'safety-alert-banner';
+    banner.innerHTML = `
       <div class="alert-content">
         <strong>Warning Dismissed</strong>
         <span>You have chosen to dismiss this warning. The website remains unverified and high risk.</span>
@@ -930,61 +783,35 @@
         </button>
       </div>
     `;
-    elements.panel.appendChild(alertBox);
+    el.panel.appendChild(banner);
 
-    const recheckBtn = alertBox.querySelector('#btnRecheck');
+    const recheckBtn = banner.querySelector('#btnRecheck');
     if (recheckBtn) {
       recheckBtn.addEventListener('click', function (e) {
         e.preventDefault();
         e.stopPropagation();
-
         if (isExtensionRuntime() && activeTabId !== null && activeTargetUrl) {
           sendRuntimeMessage({
             type: 'PHISHGUARD_REENABLE_PROTECTION',
             tabId: activeTabId,
             url: activeTargetUrl,
           }).then(function () {
-            alertBox.remove();
+            banner.remove();
             isDismissedForTab = false;
             hideConfirmation();
             if (!isWarningPageMode) {
               if (chrome.tabs && chrome.tabs.update && typeof activeTabId === 'number') {
-                try {
-                  chrome.tabs.update(activeTabId, { active: true });
-                } catch (_) {
-                  // Ignore if tab closed
-                }
+                try { chrome.tabs.update(activeTabId, { active: true }); } catch (_) {}
               }
               window.close();
             }
           });
           return;
         }
-
-        alertBox.remove();
+        banner.remove();
         hideConfirmation();
       });
     }
-  }
-
-  function sendRuntimeMessage(payload) {
-    return new Promise(function (resolve) {
-      if (!isExtensionRuntime()) {
-        resolve(null);
-        return;
-      }
-      try {
-        chrome.runtime.sendMessage(payload, function (response) {
-          if (chrome.runtime.lastError) {
-            resolve(null);
-            return;
-          }
-          resolve(response || null);
-        });
-      } catch (_) {
-        resolve(null);
-      }
-    });
   }
 
   function handleBackToSafety(e) {
@@ -992,7 +819,6 @@
       e.preventDefault();
       e.stopPropagation();
     }
-
     const banner = showNavigatingBanner();
 
     if (isExtensionRuntime() && activeTabId !== null) {
@@ -1003,15 +829,9 @@
       }).then(function () {
         if (!isWarningPageMode) {
           if (chrome.tabs && chrome.tabs.update && typeof activeTabId === 'number') {
-            try {
-              chrome.tabs.update(activeTabId, { active: true });
-            } catch (_) {
-              // Ignore if tab closed
-            }
+            try { chrome.tabs.update(activeTabId, { active: true }); } catch (_) {}
           }
-          setTimeout(function () {
-            window.close();
-          }, 350);
+          setTimeout(function () { window.close(); }, 350);
         }
       });
       return;
@@ -1031,70 +851,323 @@
       e.preventDefault();
       e.stopPropagation();
     }
-
     if (isExtensionRuntime() && activeTabId !== null && activeTargetUrl) {
       sendRuntimeMessage({
         type: 'PHISHGUARD_DISMISS_WARNING',
         tabId: activeTabId,
         url: activeTargetUrl,
       }).then(function (resp) {
-        if (resp && resp.redirected && isWarningPageMode) {
-          return;
-        }
+        if (resp && resp.redirected && isWarningPageMode) return;
         isDismissedForTab = true;
         showDismissedBanner();
       });
       return;
     }
-
     showDismissedBanner();
   }
 
-  function queryActiveTab() {
-    return new Promise(function (resolve) {
-      if (!isExtensionRuntime() || !chrome.tabs || !chrome.tabs.query) {
-        resolve(null);
-        return;
+  // ==========================================================================
+  // SECTION 4: MANUAL URL SCANNER VIEW (MERGED FROM scanner.js)
+  // ==========================================================================
+
+  function validateUserUrlInput(rawInput) {
+    const trimmed = String(rawInput || '').trim();
+    if (!trimmed) {
+      return { valid: false, error: 'Please enter a URL to check (for example: https://example.com).' };
+    }
+    if (isOwnExtensionUrl(trimmed)) {
+      return { valid: false, error: 'Cannot scan an internal PhishGuard extension URL. Please enter an external http:// or https:// website URL.' };
+    }
+    if (/\s/.test(trimmed)) {
+      return { valid: false, error: 'URL cannot contain spaces. Please check the address and try again.' };
+    }
+
+    const schemeMatch = trimmed.match(/^([a-zA-Z][a-zA-Z\d+\-.]*):/);
+    if (schemeMatch) {
+      const scheme = schemeMatch[1].toLowerCase();
+      if (scheme !== 'http' && scheme !== 'https') {
+        return {
+          valid: false,
+          error: `Unsupported URL scheme "${scheme}:". Manual scanning only evaluates external http:// or https:// web URLs.`,
+        };
       }
-      chrome.tabs.query({ active: true, currentWindow: true }, function (tabs) {
-        if (chrome.runtime.lastError || !tabs || !tabs.length) {
-          resolve(null);
-          return;
+    }
+
+    const detector = window.PhishGuardDetector;
+    if (!detector) {
+      return { valid: false, error: 'URL analyzer module is unavailable.' };
+    }
+
+    const normalized = detector.normalizeUrl(trimmed);
+    if (!normalized || !detector.isSupportedUrl(normalized.href)) {
+      return { valid: false, error: 'The entered text does not appear to be a valid web URL.' };
+    }
+
+    const host = normalized.hostname;
+    if (!schemeMatch && host !== 'localhost' && !host.includes('.') && !host.includes(':')) {
+      return { valid: false, error: 'Please enter a complete domain name or URL (for example: suspicious-site.tk/login).' };
+    }
+    return { valid: true, normalizedUrl: normalized.href, rawUrl: trimmed };
+  }
+
+  function applyScannerTheme(classification, result, explicitSubtitle) {
+    const outcome = result ? extractOutcome(result) : (classification || 'idle');
+    const isIdleOrScanning = !result && (outcome === 'idle' || outcome === 'scanning' || outcome === 'neutral');
+    const isSafe = !isIdleOrScanning && outcome === 'SAFE';
+    const isNeutral = isIdleOrScanning || outcome === 'UNVERIFIED' || outcome === 'EXEMPT';
+    const isMed = !isNeutral && !isSafe && outcome === 'SUSPICIOUS';
+    const nextTone = isNeutral ? 'neutral' : isSafe ? 'safe' : isMed ? 'suspicious' : 'phishing';
+
+    let nextSubtitle = 'Manual URL Scanner';
+    if (outcome === 'scanning') nextSubtitle = 'Manual URL Scanner • Scanning...';
+    else if (outcome === 'EXEMPT') nextSubtitle = 'Manual URL Scanner • Exempt Page';
+    else if (isSafe) nextSubtitle = 'Manual URL Scanner • Safe';
+    else if (outcome === 'PHISHING') {
+      nextSubtitle = result && result.impersonatedBrand
+        ? `⚠️ Manual Scan: Probable ${result.impersonatedBrand.name} Impersonation`
+        : '⚠️ Manual Scan: Phishing Indicators Detected';
+    } else if (outcome === 'SUSPICIOUS') {
+      nextSubtitle = '⚠️ Manual Scan: Suspicious Indicators Detected';
+    } else if (!isIdleOrScanning) {
+      nextSubtitle = '⚠️ Manual Scan: Unable to Verify URL';
+    }
+    if (explicitSubtitle) nextSubtitle = explicitSubtitle;
+
+    if (activeInterface !== 'scanner') return;
+
+    const prevTone = lastThemeTone;
+    const prevSubtitle = el.headerSubtitle ? el.headerSubtitle.textContent : '';
+
+    applyBodyAndPanelClasses(isNeutral ? STATES.NEUTRAL : isSafe ? STATES.SAFE : STATES.PHISHING, isMed);
+    if (nextTone !== prevTone) triggerAccentWash(nextTone);
+    lastThemeTone = nextTone;
+    if (isSafe || !isNeutral) playAllVideos();
+
+    if (el.headerSubtitle) {
+      el.headerSubtitle.textContent = nextSubtitle;
+      if (nextSubtitle !== prevSubtitle) pulseElement(el.headerSubtitle, 'subtitle-entering');
+    }
+  }
+
+  function renderFeatureChips(result) {
+    if (!el.featuresGrid) return;
+    el.featuresGrid.textContent = '';
+    const f = result.features;
+    if (!f || !f.valid) return;
+
+    const { structure, domain, patterns } = f;
+    const chips = [
+      {
+        text: `Protocol: ${f.protocol.replace(':', '').toUpperCase()}`,
+        tone:
+          f.isHttp && (patterns.keywords.allUniqueKeywords.length > 0 || domain.hasMisleadingDomain || structure.isPublicIp)
+            ? 'flagged' : f.isHttp ? 'caution' : 'safe',
+      },
+      { text: `Length: ${structure.urlLength} chars`, tone: patterns.isVeryLongUrl ? 'caution' : 'neutral' },
+      { text: `Domain: ${domain.registrableDomain || f.hostname}`, tone: domain.hasMisleadingDomain ? 'flagged' : 'neutral' },
+      { text: `Subdomains: ${structure.subdomainCount}`, tone: domain.hasExcessiveSubdomains ? 'flagged' : 'neutral' },
+      { text: `Hyphens: ${structure.hyphenCountInHost} host / ${structure.hyphenCountTotal} URL`, tone: patterns.hasExcessiveHyphens ? 'caution' : 'neutral' },
+      { text: `Params: ${structure.queryParamCount} • Path segs: ${structure.pathSegmentCount}`, tone: 'neutral' },
+      { text: `Special chars: ${structure.specialCharCount}`, tone: structure.specialCharCount >= 18 ? 'caution' : 'neutral' },
+    ];
+
+    if (structure.hasIpAddress) {
+      chips.push({ text: structure.isPrivateOrLocalIp ? 'Private/Local IP host' : 'Public raw IP address', tone: structure.isPrivateOrLocalIp ? 'caution' : 'flagged' });
+    }
+    if (domain.hasPunycode || domain.rawHostHasNonAscii) chips.push({ text: 'Punycode / IDN', tone: 'caution' });
+    if (domain.isHighRiskTld) chips.push({ text: `High-risk TLD (.${domain.tld})`, tone: 'flagged' });
+    if (patterns.hasAtInAuthority) chips.push({ text: '"@" userinfo redirection', tone: 'flagged' });
+    if (patterns.hasHexOrEncodedChars) {
+      chips.push({ text: `Encoded bytes: ${patterns.percentEncodedCount}`, tone: patterns.hasExcessivePercentEncoding || patterns.hasHexEscapeInAuthority ? 'flagged' : 'neutral' });
+    }
+    if (patterns.keywords.allUniqueKeywords.length > 0) {
+      chips.push({ text: `Keywords: ${patterns.keywords.allUniqueKeywords.slice(0, 4).join(', ')}`, tone: patterns.keywords.domainCredentialHits.length > 0 ? 'flagged' : 'caution' });
+    }
+
+    chips.forEach(function (item) {
+      const span = document.createElement('span');
+      span.className = 'feature-chip' + (item.tone !== 'neutral' ? ` chip-${item.tone}` : '');
+      span.textContent = item.text;
+      el.featuresGrid.appendChild(span);
+    });
+  }
+
+  function renderScanResult(inputResult) {
+    const result = inputResult && typeof inputResult === 'object' ? inputResult : buildUnverifiedResult(lastScannedUrl);
+    currentScannerResult = result;
+    if (el.scanUrlBtn) el.scanUrlBtn.disabled = false;
+
+    const activeOutputChild =
+      (el.scannerLoading && el.scannerLoading.style.display !== 'none' && el.scannerLoading) ||
+      (el.scannerResults && el.scannerResults.style.display !== 'none' && el.scannerResults) ||
+      el.scannerEmptyHint;
+
+    switchStageView(el.scannerOutputStage, activeOutputChild, el.scannerResults, {
+      displayMode: 'flex',
+      onBeforeSwap: function () {
+        applyScannerTheme(result.outcome || result.classification, result);
+        const outcome = extractOutcome(result);
+        const isSafe = outcome === 'SAFE';
+
+        if (el.scannerVerdictCard) {
+          const cardCls = isSafe ? 'status-safe' : (outcome === 'UNVERIFIED' || outcome === 'EXEMPT') ? 'status-neutral' : 'status-phishing';
+          el.scannerVerdictCard.className = `status-card scanner-verdict-card ${cardCls}`;
         }
-        resolve(tabs[0]);
-      });
-    });
-  }
+        if (el.scannerIconWrapper) {
+          el.scannerIconWrapper.innerHTML = isSafe ? ICONS.statusSafe : ICONS.statusPhishing;
+        }
+        if (el.classificationBadge) {
+          const clsMap = { SAFE: ['SAFE', ''], EXEMPT: ['EXEMPT', 'badge-neutral'], PHISHING: ['HIGH RISK', 'badge-high'], SUSPICIOUS: ['SUSPICIOUS', 'badge-medium'] };
+          const [badgeTxt, extraCls] = clsMap[outcome] || ['UNVERIFIED', 'badge-neutral'];
+          el.classificationBadge.className = `scanner-classification-badge ${extraCls}`.trim();
+          el.classificationBadge.textContent = result.riskBadge || badgeTxt;
+        }
+        if (el.scannerVerdictTitle) el.scannerVerdictTitle.textContent = result.statusTitle || 'URL Inspection Complete';
+        if (el.scannerVerdictDesc) el.scannerVerdictDesc.textContent = result.statusDetail || '';
 
-  function getTabById(tabId) {
-    return new Promise(function (resolve) {
-      if (!isExtensionRuntime() || typeof tabId !== 'number' || !chrome.tabs || !chrome.tabs.get) {
-        resolve(null);
-        return;
-      }
-      try {
-        chrome.tabs.get(tabId, function (tab) {
-          if (chrome.runtime.lastError || !tab) {
-            resolve(null);
-            return;
+        const detectedUrl = result.displayUrl || result.url || '';
+        if (el.detectedUrlDisplay) {
+          el.detectedUrlDisplay.textContent = detectedUrl;
+          el.detectedUrlDisplay.setAttribute('title', detectedUrl);
+        }
+        const detectedDom = result.detectedDomain || result.hostname || result.domain || '—';
+        if (el.detectedDomainDisplay) {
+          el.detectedDomainDisplay.textContent = detectedDom;
+          el.detectedDomainDisplay.setAttribute('title', detectedDom);
+        }
+        if (el.impersonatedBrandRow && el.impersonatedBrandDisplay) {
+          if (result.impersonatedBrand && result.impersonatedBrand.name) {
+            el.impersonatedBrandDisplay.textContent = `${result.impersonatedBrand.name} (${result.impersonatedBrand.canonicalDomain})`;
+            el.impersonatedBrandRow.style.display = 'flex';
+          } else {
+            el.impersonatedBrandRow.style.display = 'none';
           }
-          resolve(tab);
-        });
-      } catch (_) {
-        resolve(null);
-      }
+        }
+        if (el.scannerRec) el.scannerRec.textContent = result.recommendation || '';
+
+        const indicators = Array.isArray(result.indicators) ? result.indicators : [];
+        const isNonAlert = outcome === 'SAFE' || outcome === 'UNVERIFIED' || outcome === 'EXEMPT';
+        if (indicators.length > 0) {
+          if (el.scannerReasonsHeading) {
+            el.scannerReasonsHeading.textContent = isNonAlert ? 'Noted signals & security checks' : 'Reasons behind classification';
+          }
+          renderCheckList(el.reasonsList, indicators, !isNonAlert);
+        } else {
+          if (el.scannerReasonsHeading) el.scannerReasonsHeading.textContent = 'Reasons behind classification';
+          renderCheckList(el.reasonsList, result.checks, false);
+        }
+
+        renderFeatureChips(result);
+      },
     });
   }
 
-  function isOwnExtensionUrl(urlStr) {
-    if (!urlStr || !isExtensionRuntime() || !chrome.runtime.getURL) return false;
-    const extRoot = chrome.runtime.getURL('');
-    return (
-      (extRoot && urlStr.startsWith(extRoot)) ||
-      urlStr.startsWith(chrome.runtime.getURL('index.html')) ||
-      urlStr.startsWith(chrome.runtime.getURL('scanner.html'))
-    );
+  async function runManualScan(targetUrl) {
+    if (isExtensionRuntime()) {
+      const resp = await sendRuntimeMessage({ type: 'PHISHGUARD_MANUAL_SCAN', url: targetUrl });
+      if (resp && resp.ok && resp.result) {
+        if (!resp.result.features && window.PhishGuardDetector) {
+          resp.result.features = window.PhishGuardDetector.extractFeatures(targetUrl);
+        }
+        return resp.result;
+      }
+    }
+    return window.PhishGuardDetector ? window.PhishGuardDetector.analyzeUrl(targetUrl) : null;
   }
+
+  async function handleScanSubmit(e) {
+    if (e) e.preventDefault();
+    if (el.scannerError) {
+      el.scannerError.textContent = '';
+      el.scannerError.style.display = 'none';
+    }
+
+    const validation = validateUserUrlInput(el.scannerUrlInput ? el.scannerUrlInput.value : '');
+    if (!validation.valid) {
+      if (el.scannerError) {
+        el.scannerError.textContent = validation.error;
+        el.scannerError.style.display = 'block';
+      }
+      if (!currentScannerResult) applyScannerTheme('idle', null, 'Manual URL Scanner');
+      return;
+    }
+
+    const scanInput = validation.rawUrl || validation.normalizedUrl;
+    lastScannedUrl = scanInput;
+    if (el.scanUrlBtn) el.scanUrlBtn.disabled = true;
+
+    const activeOutput =
+      (el.scannerResults && el.scannerResults.style.display !== 'none' && el.scannerResults) ||
+      el.scannerEmptyHint;
+    switchStageView(el.scannerOutputStage, activeOutput, el.scannerLoading, {
+      displayMode: 'flex',
+      onBeforeSwap: function () {
+        applyScannerTheme('scanning', null, 'Manual URL Scanner • Scanning...');
+      },
+    });
+
+    try {
+      const [result] = await Promise.all([
+        runManualScan(scanInput),
+        new Promise(function (r) { setTimeout(r, 160); }),
+      ]);
+      renderScanResult(result || buildUnverifiedResult(scanInput));
+    } catch (_) {
+      renderScanResult(buildUnverifiedResult(scanInput));
+    }
+  }
+
+  function openScanner() {
+    if (!el.scannerView || !el.panelStage) return;
+    if (el.openInTabBtn) {
+      el.openInTabBtn.style.display = isExtensionRuntime() && !isFullTabMode() ? 'inline-flex' : 'none';
+    }
+    if (activeInterface === 'scanner') {
+      if (el.scannerUrlInput) el.scannerUrlInput.focus();
+      return;
+    }
+
+    const fromView = activeInterface === 'confirmation' ? el.confirmationView : el.panelBody;
+    switchStageView(el.panelStage, fromView, el.scannerView, {
+      onBeforeSwap: function () {
+        removeExistingAlertBanner();
+        activeInterface = 'scanner';
+        setChromeHeaderAndFooter('scanner', true);
+        document.title = 'PhishGuard – Check a URL';
+        if (currentScannerResult) {
+          applyScannerTheme(currentScannerResult.outcome, currentScannerResult);
+        } else {
+          applyScannerTheme('idle', null, 'Manual URL Scanner');
+        }
+        document.documentElement.classList.remove('pg-hydrating');
+        if (el.body) el.body.classList.remove('pg-booting');
+      },
+    });
+    if (el.scannerUrlInput) el.scannerUrlInput.focus();
+  }
+
+  function openTabStatus() {
+    if (activeInterface !== 'scanner') return;
+    if (currentDetectionResult) {
+      applyDetectionResult(currentDetectionResult, {
+        dismissed: isDismissedForTab,
+        exitScanner: true,
+        forceTransition: true,
+      });
+      return;
+    }
+    if (window.PhishGuardDetector) {
+      const url = activeTargetUrl || DEFAULT_PREVIEW_URLS[STATES.PHISHING];
+      applyDetectionResult(window.PhishGuardDetector.analyzeUrl(url), {
+        exitScanner: true,
+        forceTransition: true,
+      });
+    }
+  }
+
+  // ==========================================================================
+  // SECTION 5: MODE INITIALIZATION (EXTENSION VS WEB PREVIEW) & EVENT WIRING
+  // ==========================================================================
 
   function extractWarningParamsFromUrl(urlStr) {
     try {
@@ -1110,28 +1183,17 @@
     }
   }
 
-  async function syncStatusForTab(tabId, rawUrl, options) {
-    const opts = options || {};
-    const warningPrefix = chrome.runtime.getURL('index.html');
+  async function syncStatusForTab(tabId, rawUrl, opts) {
     let lookupTabId = tabId;
     let lookupUrl = rawUrl || '';
-    let isFromWarningUrl = false;
-
-    if (lookupUrl.startsWith(warningPrefix)) {
-      const warningMeta = extractWarningParamsFromUrl(lookupUrl);
-      if (warningMeta.mode === 'warning') {
-        isFromWarningUrl = true;
-      }
-      if (warningMeta.url) {
-        lookupUrl = warningMeta.url;
-      }
-      if (warningMeta.tabId !== null) {
-        lookupTabId = warningMeta.tabId;
-      }
-    }
+    let fromWarningUrl = false;
 
     if (isOwnExtensionUrl(lookupUrl)) {
-      lookupUrl = '';
+      const meta = extractWarningParamsFromUrl(lookupUrl);
+      if (meta.mode === 'warning') fromWarningUrl = true;
+      lookupUrl = meta.url || '';
+      if (meta.tabId !== null) lookupTabId = meta.tabId;
+      if (isOwnExtensionUrl(lookupUrl)) lookupUrl = '';
     }
 
     activeTabId = typeof lookupTabId === 'number' ? lookupTabId : activeTabId;
@@ -1141,248 +1203,187 @@
       type: 'PHISHGUARD_GET_TAB_STATUS',
       tabId: activeTabId,
       url: activeTargetUrl,
-      fromWarningPage: isFromWarningUrl,
+      fromWarningPage: fromWarningUrl,
       fromStatusTab: isFullTabStatusMode,
     });
 
     if (bgResponse && bgResponse.ok && 'result' in bgResponse) {
-      const resolvedBgResult = bgResponse.result;
-      activeTargetUrl = (resolvedBgResult && resolvedBgResult.url) || activeTargetUrl;
-      applyDetectionResult(resolvedBgResult, {
+      activeTargetUrl = (bgResponse.result && bgResponse.result.url) || activeTargetUrl;
+      applyDetectionResult(bgResponse.result, {
         dismissed: bgResponse.dismissed,
-        skipTransition: opts.skipTransition !== undefined ? opts.skipTransition : !hasHydratedInitialState,
-        exitScanner: Boolean(opts.exitScanner),
-        forceTransition: Boolean(opts.forceTransition),
+        skipTransition: opts && opts.skipTransition !== undefined ? opts.skipTransition : !hasHydratedInitialState,
+        exitScanner: Boolean(opts && opts.exitScanner),
+        forceTransition: Boolean(opts && opts.forceTransition),
       });
-      if (isPopupMode && resolvedBgResult && resolvedBgResult.blocked && typeof window.close === 'function') {
+      if (isPopupMode && bgResponse.result && bgResponse.result.blocked) {
         window.close();
       }
       return;
     }
 
-    const fallbackResult = window.PhishGuardDetector
+    const fallback = window.PhishGuardDetector
       ? window.PhishGuardDetector.analyzeUrl(activeTargetUrl)
-      : buildInvalidWarningResult();
-    applyDetectionResult(fallbackResult, {
-      skipTransition: opts.skipTransition !== undefined ? opts.skipTransition : !hasHydratedInitialState,
-      exitScanner: Boolean(opts.exitScanner),
-      forceTransition: Boolean(opts.forceTransition),
+      : buildUnverifiedResult(activeTargetUrl);
+    applyDetectionResult(fallback, {
+      skipTransition: opts && opts.skipTransition !== undefined ? opts.skipTransition : !hasHydratedInitialState,
+      exitScanner: Boolean(opts && opts.exitScanner),
+      forceTransition: Boolean(opts && opts.forceTransition),
     });
   }
 
   async function loadExtensionState() {
-    const pageParams = new URLSearchParams(window.location.search);
-    const paramMode = pageParams.get('mode');
-    const paramUrl = pageParams.get('url');
-    const paramTabId = pageParams.get('tabId');
-    const paramTargetTabId = pageParams.get('targetTabId');
-    const paramTargetUrl = pageParams.get('targetUrl');
+    const params = new URLSearchParams(window.location.search);
+    const mode = params.get('mode');
+    isPopupMode = mode === 'popup';
+    if (isPopupMode) document.documentElement.classList.add('pg-popup');
 
-    isPopupMode = paramMode === 'popup';
-    if (isPopupMode && document.documentElement && document.documentElement.classList) {
-      document.documentElement.classList.add('pg-popup');
-    }
-
-    // Case 0: Dedicated / Opened Manual URL Scanner (?mode=scanner&scanUrl=...)
-    if (paramMode === 'scanner') {
-      isWarningPageMode = false;
+    // Mode A: Manual URL Scanner (?mode=scanner&scanUrl=...)
+    if (mode === 'scanner') {
       isFullTabStatusMode = true;
-      const passedScanUrl =
-        pageParams.get('scanUrl') ||
-        pageParams.get('targetUrl') ||
-        pageParams.get('url') ||
-        pageParams.get('prefill') ||
-        '';
       openScanner();
-      if (passedScanUrl && window.PhishGuardScanner && typeof window.PhishGuardScanner.loadScannedUrl === 'function') {
-        await window.PhishGuardScanner.loadScannedUrl(passedScanUrl, { autoScan: true });
+      const scanUrl = params.get('scanUrl') || params.get('targetUrl') || params.get('url') || '';
+      if (scanUrl && el.scannerUrlInput) {
+        el.scannerUrlInput.value = scanUrl;
+        await handleScanSubmit();
       }
       return;
     }
 
-    // Case 1: Automatic Full-Screen Warning Interstitial (?mode=warning&tabId=...&url=...)
-    if (paramMode === 'warning') {
+    // Mode B: Full-screen Phishing Warning (?mode=warning&tabId=...&url=...)
+    if (mode === 'warning') {
       isWarningPageMode = true;
-      isFullTabStatusMode = false;
-      activeTargetUrl = paramUrl || '';
-      activeTabId = paramTabId !== null && !Number.isNaN(Number(paramTabId)) ? Number(paramTabId) : null;
+      const paramUrl = params.get('url') || '';
+      const rawTabId = params.get('tabId');
+      activeTargetUrl = paramUrl;
+      activeTabId = rawTabId !== null && !Number.isNaN(Number(rawTabId)) ? Number(rawTabId) : null;
 
-      // Render synchronously immediately with zero flash of stale/hardcoded UI
-      let localClass = '';
+      let localVerdict = '';
       if (paramUrl && window.PhishGuardDetector) {
-        const localResult = window.PhishGuardDetector.analyzeUrl(paramUrl);
-        localClass = localResult.riskLevel || localResult.classification || '';
-        applyDetectionResult(localResult, { skipTransition: true });
+        const res = window.PhishGuardDetector.analyzeUrl(paramUrl);
+        localVerdict = res.outcome || '';
+        applyDetectionResult(res, { skipTransition: true });
       } else {
-        applyDetectionResult(buildInvalidWarningResult(), { skipTransition: true });
+        applyDetectionResult(buildUnverifiedResult(paramUrl), { skipTransition: true });
       }
 
       if (activeTabId === null) {
-        const currentTab = await queryActiveTab();
-        if (currentTab && typeof currentTab.id === 'number') {
-          activeTabId = currentTab.id;
-        }
+        const tab = await queryActiveTab();
+        if (tab && typeof tab.id === 'number') activeTabId = tab.id;
       }
 
-      const bgResponse = await sendRuntimeMessage({
+      const bgResp = await sendRuntimeMessage({
         type: 'PHISHGUARD_GET_TAB_STATUS',
         tabId: activeTabId,
-        url: paramUrl || '',
+        url: paramUrl,
         fromWarningPage: true,
       });
-
-      if (bgResponse && bgResponse.ok && 'result' in bgResponse) {
-        const resolvedBgClass = extractInterfaceClassification(bgResponse.result) || '';
-        const changedVerdict =
-          resolvedBgClass !== localClass || Boolean(bgResponse.dismissed);
-        applyDetectionResult(bgResponse.result, {
-          dismissed: bgResponse.dismissed,
-          skipTransition: !changedVerdict,
-        });
+      if (bgResp && bgResp.ok && bgResp.result) {
+        const changed = extractOutcome(bgResp.result) !== localVerdict || Boolean(bgResp.dismissed);
+        applyDetectionResult(bgResp.result, { dismissed: bgResp.dismissed, skipTransition: !changed });
       }
       return;
     }
 
-    // Case 2: Full-Tab Security Status Viewer (?mode=status&targetTabId=...&targetUrl=...)
-    if (paramMode === 'status') {
+    // Mode C: Full-tab Status Viewer (?mode=status&targetTabId=...&targetUrl=...)
+    if (mode === 'status') {
       isFullTabStatusMode = true;
-      isWarningPageMode = false;
-      const parsedTargetId =
-        paramTargetTabId !== null && paramTargetTabId !== '' && !Number.isNaN(Number(paramTargetTabId))
-          ? Number(paramTargetTabId)
-          : null;
-      activeTabId = parsedTargetId;
-      activeTargetUrl = paramTargetUrl || '';
+      const rawId = params.get('targetTabId');
+      const targetTabId = rawId !== null && rawId !== '' && !Number.isNaN(Number(rawId)) ? Number(rawId) : null;
+      activeTabId = targetTabId;
+      activeTargetUrl = params.get('targetUrl') || '';
 
-      // Render known targetUrl immediately if available so the full-tab UI shows zero flicker
       if (activeTargetUrl && window.PhishGuardDetector) {
-        applyDetectionResult(window.PhishGuardDetector.analyzeUrl(activeTargetUrl), {
-          skipTransition: !hasHydratedInitialState,
-        });
+        applyDetectionResult(window.PhishGuardDetector.analyzeUrl(activeTargetUrl), { skipTransition: true });
       } else {
         showLoadingPlaceholder();
       }
 
-      // Confirm live URL of target tab in case it updated while opening
-      const liveTargetTab = parsedTargetId !== null ? await getTabById(parsedTargetId) : null;
-      const resolvedUrl =
-        liveTargetTab && liveTargetTab.url && !isOwnExtensionUrl(liveTargetTab.url)
-          ? liveTargetTab.url
-          : activeTargetUrl;
-
-      await syncStatusForTab(parsedTargetId, resolvedUrl, {
-        skipTransition: true,
-      });
+      const liveTab = targetTabId !== null ? await getTabById(targetTabId) : null;
+      const resolvedUrl = liveTab && liveTab.url && !isOwnExtensionUrl(liveTab.url) ? liveTab.url : activeTargetUrl;
+      await syncStatusForTab(targetTabId, resolvedUrl, { skipTransition: true });
       return;
     }
 
-    // Case 3: Direct / Fallback Invocation (Popup or direct chrome-extension://.../index.html)
+    // Mode D: Toolbar Popup or Direct Launch
     showLoadingPlaceholder();
     const activeTab = await queryActiveTab();
-
     if (!activeTab) {
-      applyDetectionResult(
-        window.PhishGuardDetector ? window.PhishGuardDetector.analyzeUrl('') : buildInvalidWarningResult(),
-        { skipTransition: true }
-      );
+      applyDetectionResult(buildUnverifiedResult(''), { skipTransition: true });
       return;
     }
 
-    // If activeTab is itself our extension tab (e.g. opened directly or from scanner.html),
-    // fetch the most recently active website tab from background instead of scanning index.html!
-    const activeTabUrl = activeTab.url || activeTab.pendingUrl || '';
-    if (isOwnExtensionUrl(activeTabUrl)) {
-      if (!isPopupMode) {
-        isFullTabStatusMode = true;
-      }
-      const lastTargetResp = await sendRuntimeMessage({ type: 'PHISHGUARD_GET_LAST_TARGET_TAB' });
-      if (lastTargetResp && lastTargetResp.ok && lastTargetResp.targetUrl && !isOwnExtensionUrl(lastTargetResp.targetUrl)) {
-        await syncStatusForTab(lastTargetResp.targetTabId, lastTargetResp.targetUrl);
+    const tabUrl = activeTab.url || activeTab.pendingUrl || '';
+    if (isOwnExtensionUrl(tabUrl)) {
+      if (!isPopupMode) isFullTabStatusMode = true;
+      const lastTarget = await sendRuntimeMessage({ type: 'PHISHGUARD_GET_LAST_TARGET_TAB' });
+      if (lastTarget && lastTarget.ok && lastTarget.targetUrl && !isOwnExtensionUrl(lastTarget.targetUrl)) {
+        await syncStatusForTab(lastTarget.targetTabId, lastTarget.targetUrl);
         return;
       }
       applyDetectionResult(
-        window.PhishGuardDetector ? window.PhishGuardDetector.analyzeUrl('') : buildInvalidWarningResult(),
+        window.PhishGuardDetector ? window.PhishGuardDetector.analyzeUrl('') : buildUnverifiedResult(''),
         { skipTransition: true }
       );
       return;
     }
 
-    // Immediately analyze and render the active tab's URL synchronously before awaiting background IPC
-    // so the popup never flashes a fallback/placeholder frame before displaying the true verdict.
     const tabId = typeof activeTab.id === 'number' ? activeTab.id : null;
-    if (activeTabUrl && window.PhishGuardDetector) {
+    if (tabUrl && window.PhishGuardDetector) {
       activeTabId = tabId;
-      activeTargetUrl = activeTabUrl;
-      applyDetectionResult(window.PhishGuardDetector.analyzeUrl(activeTabUrl), {
-        skipTransition: true,
-      });
+      activeTargetUrl = tabUrl;
+      applyDetectionResult(window.PhishGuardDetector.analyzeUrl(tabUrl), { skipTransition: true });
     }
-
-    await syncStatusForTab(
-      tabId,
-      activeTabUrl
-    );
+    await syncStatusForTab(tabId, tabUrl);
   }
 
   function loadStandalonePreviewState() {
     const params = new URLSearchParams(window.location.search);
-    const paramMode = params.get('mode');
+    const mode = params.get('mode');
     const paramUrl = params.get('url');
-    isPopupMode = paramMode === 'popup';
-    if (isPopupMode && document.documentElement && document.documentElement.classList) {
-      document.documentElement.classList.add('pg-popup');
-    }
+    isPopupMode = mode === 'popup';
+    if (isPopupMode) document.documentElement.classList.add('pg-popup');
 
     const previewUrl = paramUrl || DEFAULT_PREVIEW_URLS[STATES.PHISHING];
     if (window.PhishGuardDetector) {
       activeTargetUrl = paramUrl || '';
-      applyDetectionResult(window.PhishGuardDetector.analyzeUrl(previewUrl), {
-        skipTransition: true,
-      });
+      applyDetectionResult(window.PhishGuardDetector.analyzeUrl(previewUrl), { skipTransition: true });
     } else {
-      applyDetectionResult(buildInvalidWarningResult(), { skipTransition: true });
+      applyDetectionResult(buildUnverifiedResult(previewUrl), { skipTransition: true });
+    }
+
+    if (mode === 'scanner') {
+      openScanner();
+      const scanUrl = params.get('scanUrl') || '';
+      if (scanUrl && el.scannerUrlInput) {
+        el.scannerUrlInput.value = scanUrl;
+        handleScanSubmit();
+      }
     }
   }
 
   function setupEventListeners() {
-    const liveExtension = isExtensionRuntime();
+    const liveExt = isExtensionRuntime();
 
-    // State indicator buttons: mutually exclusive; hidden button cannot trigger actions
-    if (elements.btnStatePhishing) {
-      elements.btnStatePhishing.addEventListener('click', function () {
-        if (
-          liveExtension ||
-          elements.btnStatePhishing.disabled ||
-          elements.btnStatePhishing.hidden ||
-          elements.btnStatePhishing.getAttribute('aria-hidden') === 'true'
-        ) {
-          return;
-        }
-        setState(STATES.PHISHING);
+    // Preview Safe / Phishing pills (standalone web preview only)
+    if (el.btnStatePhishing) {
+      el.btnStatePhishing.addEventListener('click', function () {
+        if (!liveExt && !el.btnStatePhishing.disabled) setState(STATES.PHISHING);
       });
     }
-    if (elements.btnStateSafe) {
-      elements.btnStateSafe.addEventListener('click', function () {
-        if (
-          liveExtension ||
-          elements.btnStateSafe.disabled ||
-          elements.btnStateSafe.hidden ||
-          elements.btnStateSafe.getAttribute('aria-hidden') === 'true'
-        ) {
-          return;
-        }
-        setState(STATES.SAFE);
+    if (el.btnStateSafe) {
+      el.btnStateSafe.addEventListener('click', function () {
+        if (!liveExt && !el.btnStateSafe.disabled) setState(STATES.SAFE);
       });
     }
 
-    // Settings/refresh icon: re-analyze current URL in live mode, or toggle preview in standalone mode
-    if (elements.settingsIcon) {
-      if (liveExtension) {
-        elements.settingsIcon.setAttribute('title', 'Re-scan current website');
-        elements.settingsIcon.setAttribute('aria-label', 'Re-scan current website');
+    // Settings icon: re-scan active tab in Chrome, or toggle Safe/Phishing in web preview
+    if (el.settingsIcon) {
+      if (liveExt) {
+        el.settingsIcon.setAttribute('title', 'Re-scan current website');
+        el.settingsIcon.setAttribute('aria-label', 'Re-scan current website');
       }
-      elements.settingsIcon.addEventListener('click', function () {
-        if (liveExtension && activeTabId !== null && activeTargetUrl) {
+      el.settingsIcon.addEventListener('click', function () {
+        if (liveExt && activeTabId !== null && activeTargetUrl) {
           sendRuntimeMessage({
             type: 'PHISHGUARD_REANALYZE_URL',
             tabId: activeTabId,
@@ -1390,106 +1391,97 @@
             skipRedirect: isWarningPageMode,
           }).then(function (resp) {
             if (resp && resp.ok && resp.result) {
-              applyDetectionResult(resp.result, {
-                dismissed: resp.dismissed,
-                forceIconReplay: true,
-              });
+              applyDetectionResult(resp.result, { dismissed: resp.dismissed, forceIconReplay: true });
             }
           });
           return;
         }
-        const nextState = currentState === STATES.PHISHING ? STATES.SAFE : STATES.PHISHING;
-        setState(nextState);
+        setState(currentState === STATES.PHISHING ? STATES.SAFE : STATES.PHISHING);
       });
     }
 
-    // Manual URL Scanner access (smooth inline switch without page reload)
-    if (elements.openScannerBtn) {
-      elements.openScannerBtn.addEventListener('click', function (e) {
+    // Status & Confirmation buttons
+    if (el.openScannerBtn) {
+      el.openScannerBtn.addEventListener('click', function (e) {
         e.preventDefault();
         e.stopPropagation();
         openScanner();
       });
     }
-
-    // Avoid This Website -> Back to safety
-    if (elements.avoidBtn) {
-      elements.avoidBtn.addEventListener('click', handleBackToSafety);
-    }
-
-    // Dismiss button -> confirmation interface
-    if (elements.closeBtn) {
-      elements.closeBtn.addEventListener('click', function (e) {
+    if (el.avoidBtn) el.avoidBtn.addEventListener('click', handleBackToSafety);
+    if (el.closeBtn) {
+      el.closeBtn.addEventListener('click', function (e) {
         e.preventDefault();
         e.stopPropagation();
         showConfirmation();
       });
     }
+    if (el.btnBackToSafety) el.btnBackToSafety.addEventListener('click', handleBackToSafety);
+    if (el.btnDismissAnyway) el.btnDismissAnyway.addEventListener('click', handleDismissAnyway);
 
-    // Confirmation interface: "Go Back to Safety" -> navigate away to safety
-    if (elements.btnBackToSafety) {
-      elements.btnBackToSafety.addEventListener('click', handleBackToSafety);
+    // Scanner form & navigation controls
+    if (el.scannerForm) el.scannerForm.addEventListener('submit', handleScanSubmit);
+    if (el.clearScannerBtn) {
+      el.clearScannerBtn.addEventListener('click', function () {
+        if (el.scannerUrlInput) {
+          el.scannerUrlInput.value = '';
+          el.scannerUrlInput.focus();
+        }
+        if (el.scannerError) {
+          el.scannerError.textContent = '';
+          el.scannerError.style.display = 'none';
+        }
+        if (el.scanUrlBtn) el.scanUrlBtn.disabled = false;
+        currentScannerResult = null;
+        lastScannedUrl = '';
+        const activeOut = (el.scannerResults && el.scannerResults.style.display !== 'none' && el.scannerResults) || el.scannerLoading;
+        switchStageView(el.scannerOutputStage, activeOut, el.scannerEmptyHint, {
+          displayMode: 'block',
+          onBeforeSwap: function () { applyScannerTheme('idle', null, 'Manual URL Scanner'); },
+        });
+      });
     }
-
-    // Confirmation interface: "Dismiss Anyway"
-    if (elements.btnDismissAnyway) {
-      elements.btnDismissAnyway.addEventListener('click', handleDismissAnyway);
+    if (el.backToTabBtn) {
+      el.backToTabBtn.addEventListener('click', openTabStatus);
     }
-
-    // Keep Status view synchronized when the watched tab navigates or when toolbar icon re-targets this tab
-    if (liveExtension && chrome.tabs && chrome.tabs.onUpdated) {
-      chrome.tabs.onUpdated.addListener(function (tabId, changeInfo, tab) {
-        if (isWarningPageMode) return;
-        if (tabId === activeTabId && (changeInfo.url || changeInfo.status === 'complete')) {
-          const nextUrl = changeInfo.url || (tab && tab.url) || activeTargetUrl;
-          if (!isOwnExtensionUrl(nextUrl)) {
-            if (isFullTabStatusMode && window.history && typeof window.history.replaceState === 'function') {
-              const params = new URLSearchParams();
-              params.set('mode', 'status');
-              if (typeof tabId === 'number') params.set('targetTabId', String(tabId));
-              if (nextUrl) params.set('targetUrl', nextUrl);
-              try {
-                window.history.replaceState(null, '', `?${params.toString()}`);
-              } catch (_) {
-                // Ignore history replace restriction
-              }
+    if (el.openInTabBtn) {
+      el.openInTabBtn.addEventListener('click', function () {
+        if (!liveExt || !chrome.tabs || !chrome.tabs.create) return;
+        const candidate = (el.scannerUrlInput && el.scannerUrlInput.value.trim()) || lastScannedUrl || '';
+        if (candidate) {
+          const check = validateUserUrlInput(candidate);
+          if (!check.valid) {
+            if (el.scannerError) {
+              el.scannerError.textContent = check.error;
+              el.scannerError.style.display = 'block';
             }
-            syncStatusForTab(tabId, nextUrl, { skipTransition: false });
+            return;
           }
         }
+        const query = candidate ? `&scanUrl=${encodeURIComponent(candidate)}` : '';
+        chrome.tabs.create({ url: chrome.runtime.getURL(`index.html?mode=scanner${query}`) });
       });
     }
 
-    if (liveExtension && chrome.tabs && chrome.tabs.onActivated) {
-      chrome.tabs.onActivated.addListener(async function (activeInfo) {
-        if (isWarningPageMode || !activeInfo || typeof activeInfo.tabId !== 'number') return;
-        const activatedTab = await getTabById(activeInfo.tabId);
-        if (!activatedTab || isOwnExtensionUrl(activatedTab.url || '')) return;
-        await syncStatusForTab(activatedTab.id, activatedTab.url || '', { skipTransition: false });
+    // Keep full-tab extension status view synced when active tab changes
+    if (liveExt && chrome.tabs && chrome.tabs.onUpdated) {
+      chrome.tabs.onUpdated.addListener(function (tabId, changeInfo, tab) {
+        if (isWarningPageMode || tabId !== activeTabId) return;
+        if (changeInfo.url || changeInfo.status === 'complete') {
+          const nextUrl = changeInfo.url || (tab && tab.url) || activeTargetUrl;
+          if (!isOwnExtensionUrl(nextUrl)) syncStatusForTab(tabId, nextUrl, { skipTransition: false });
+        }
       });
     }
-
-    if (liveExtension && chrome.runtime && chrome.runtime.onMessage && typeof chrome.runtime.onMessage.addListener === 'function') {
-      chrome.runtime.onMessage.addListener(function (message, _sender, sendResponse) {
-        if (!message || message.type !== 'PHISHGUARD_SYNC_STATUS_TAB') {
-          return false;
-        }
-        if (isWarningPageMode) {
-          return false;
-        }
+    if (liveExt && chrome.runtime && chrome.runtime.onMessage) {
+      chrome.runtime.onMessage.addListener(function (msg, _sender, sendResponse) {
+        if (!msg || msg.type !== 'PHISHGUARD_SYNC_STATUS_TAB' || isWarningPageMode) return false;
         isFullTabStatusMode = true;
-        if (message.statusUrl && window.history && typeof window.history.replaceState === 'function') {
-          try {
-            window.history.replaceState(null, '', message.statusUrl);
-          } catch (_) {
-            // Ignore history replace restriction
-          }
-        }
-        syncStatusForTab(
-          typeof message.targetTabId === 'number' ? message.targetTabId : null,
-          message.targetUrl || '',
-          { exitScanner: true, forceTransition: true, skipTransition: false }
-        );
+        syncStatusForTab(typeof msg.targetTabId === 'number' ? msg.targetTabId : null, msg.targetUrl || '', {
+          exitScanner: true,
+          forceTransition: true,
+          skipTransition: false,
+        });
         sendResponse({ ok: true });
         return false;
       });
@@ -1499,51 +1491,30 @@
   document.addEventListener('DOMContentLoaded', function () {
     initElements();
     setupEventListeners();
-
     if (isExtensionRuntime()) {
       loadExtensionState();
     } else {
       loadStandalonePreviewState();
     }
-
-    const transitions = getTransitions();
-    if (transitions) {
-      transitions.playAllVideos(document);
-    } else {
-      playVideo(elements.bgVideo);
-      playVideo(elements.panelBgVideo);
-    }
+    playAllVideos();
   });
 
+  // Public helpers for debugging or external scripts
   window.PhishGuard = {
-    setState: setState,
-    applyDetectionResult: applyDetectionResult,
-    resolveInterfaceState: resolveInterfaceState,
-    extractInterfaceClassification: extractInterfaceClassification,
-    openScanner: openScanner,
-    openTabStatus: openTabStatus,
-    syncThemeTone: syncThemeTone,
-    getActiveInterface: function () {
-      return activeInterface;
-    },
-    isWarningMode: function () {
-      return isWarningPageMode;
-    },
-    isPopupMode: function () {
-      return isPopupMode;
-    },
-    isFullTabMode: function () {
-      return isFullTabMode();
-    },
+    STATES,
+    setState,
+    openScanner,
+    openTabStatus,
+    applyDetectionResult,
     analyzeUrl: function (url) {
       return window.PhishGuardDetector ? window.PhishGuardDetector.analyzeUrl(url) : null;
     },
-    getState: function () {
-      return currentState;
-    },
-    getLastResult: function () {
-      return currentDetectionResult;
-    },
-    STATES: STATES,
+    getState: function () { return currentState; },
+    getLastResult: function () { return currentDetectionResult; },
+    getActiveInterface: function () { return activeInterface; },
+  };
+  window.PhishGuardScanner = {
+    validateUserUrlInput,
+    scanUrl: handleScanSubmit,
   };
 })();

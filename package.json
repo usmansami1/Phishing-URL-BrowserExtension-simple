@@ -1,0 +1,16 @@
+{
+  "name": "phishguard-url-detector",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Real-time heuristic phishing URL analysis and manual URL inspection.",
+  "scripts": {
+    "dev": "node server.js",
+    "start": "node server.js",
+    "build": "node -e \"console.log('Static assets ready')\"",
+    "lint": "node --check server.js && node --check background.js && node --check content.js && node --check src/detector.js && node --check src/app.js",
+    "test": "node --test tests/detection.test.js"
+  },
+  "dependencies": {
+    "express": "^4.21.2"
+  }
+}

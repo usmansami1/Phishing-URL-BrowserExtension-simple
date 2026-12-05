@@ -1,64 +1,65 @@
 /**
- * PhishGuard - Content Script
- * Monitors top-level page URL transitions (including history back/forward,
- * hash changes, and bfcache restores) and lightweight page form signals.
+ * ============================================================================
+ * FILE: content.js
+ * ============================================================================
+ * PURPOSE:
+ *   Lightweight Content Script injected into http:// and https:// web pages
+ *   when PhishGuard is loaded as a Chrome Extension.
+ *
+ * WHAT THIS FILE DOES:
+ *   1. Reports top-level page URL changes (initial load, SPA popstate,
+ *      hashchange, and browser back/forward cache restore) to background.js.
+ *   2. Checks the DOM for two simple page signals:
+ *      - Password input fields on unencrypted HTTP pages
+ *      - Forms submitting to an external (cross-origin) domain
+ *
+ * PROJECT MAP:
+ *   Registered in: manifest.json ("content_scripts")
+ *   Sends messages to: background.js
+ *     - PHISHGUARD_CONTENT_URL
+ *     - PHISHGUARD_PAGE_SIGNALS
+ * ============================================================================
  */
 (function () {
   'use strict';
 
-  // Top-level frame only
+  // Only inspect the top-level window (skip embedded iframes)
   if (window !== window.top) return;
 
   let lastReportedUrl = '';
   let signalsSentForUrl = '';
 
-  function isContextValid() {
-    return typeof chrome !== 'undefined' && Boolean(chrome.runtime && chrome.runtime.id);
-  }
-
   function safeSendMessage(payload) {
-    if (!isContextValid()) return;
+    if (typeof chrome === 'undefined' || !chrome.runtime || !chrome.runtime.id) return;
     try {
-      const maybePromise = chrome.runtime.sendMessage(payload);
-      if (maybePromise && typeof maybePromise.catch === 'function') {
-        maybePromise.catch(function () {
-          // Ignore transient service worker wake-up or closed channel errors
-        });
-      }
+      const p = chrome.runtime.sendMessage(payload);
+      if (p && typeof p.catch === 'function') p.catch(function () {});
     } catch (_) {
-      // Extension context may be invalidated after extension reload
+      // Ignore if extension was reloaded while tab is open
     }
   }
 
   function reportCurrentUrl(eventType) {
     const currentUrl = window.location.href;
-    if (!currentUrl || (!currentUrl.startsWith('http://') && !currentUrl.startsWith('https://'))) {
-      return;
-    }
-    if (eventType !== 'pageshow' && currentUrl === lastReportedUrl) {
-      return;
-    }
+    if (!currentUrl || (!currentUrl.startsWith('http://') && !currentUrl.startsWith('https://'))) return;
+    if (eventType !== 'pageshow' && currentUrl === lastReportedUrl) return;
     lastReportedUrl = currentUrl;
-    safeSendMessage({
-      type: 'PHISHGUARD_CONTENT_URL',
-      url: currentUrl,
-      event: eventType,
-    });
+    safeSendMessage({ type: 'PHISHGUARD_CONTENT_URL', url: currentUrl, event: eventType });
   }
 
-  function inspectLightweightPageSignals() {
+  function inspectPageFormSignals() {
     const currentUrl = window.location.href;
     if (!currentUrl || signalsSentForUrl === currentUrl) return;
     if (!currentUrl.startsWith('http://') && !currentUrl.startsWith('https://')) return;
 
     const hasPasswordField = Boolean(document.querySelector('input[type="password"]'));
     let hasCrossOriginForm = false;
-
     const currentHost = window.location.hostname.toLowerCase();
-    const forms = document.querySelectorAll('form[action]');
-    for (let i = 0; i < forms.length; i++) {
-      const rawAction = forms[i].getAttribute('action');
-      if (!rawAction || rawAction.startsWith('#') || rawAction.startsWith('/')) continue;
+
+    document.querySelectorAll('form[action]').forEach(function (form) {
+      if (hasCrossOriginForm) return;
+      const rawAction = form.getAttribute('action');
+      if (!rawAction || rawAction.startsWith('#') || rawAction.startsWith('/')) return;
       try {
         const actionUrl = new URL(rawAction, currentUrl);
         if (
@@ -66,48 +67,28 @@
           actionUrl.hostname.toLowerCase() !== currentHost
         ) {
           hasCrossOriginForm = true;
-          break;
         }
-      } catch (_) {
-        // Ignore malformed form action
-      }
-    }
+      } catch (_) {}
+    });
 
-    // Only notify background when an actionable signal is present on this page
     if ((hasPasswordField && window.location.protocol === 'http:') || hasCrossOriginForm) {
       signalsSentForUrl = currentUrl;
       safeSendMessage({
         type: 'PHISHGUARD_PAGE_SIGNALS',
         url: currentUrl,
-        signals: {
-          hasPasswordField,
-          hasCrossOriginForm,
-        },
+        signals: { hasPasswordField, hasCrossOriginForm },
       });
     }
   }
 
-  // Initial URL extraction
   reportCurrentUrl('load');
-
-  // Client-side navigation & bfcache restoration listeners
-  window.addEventListener('popstate', function () {
-    reportCurrentUrl('popstate');
-  });
-
-  window.addEventListener('hashchange', function () {
-    reportCurrentUrl('hashchange');
-  });
-
-  window.addEventListener('pageshow', function (event) {
-    if (event.persisted) {
-      reportCurrentUrl('pageshow');
-    }
-  });
+  window.addEventListener('popstate', function () { reportCurrentUrl('popstate'); });
+  window.addEventListener('hashchange', function () { reportCurrentUrl('hashchange'); });
+  window.addEventListener('pageshow', function (evt) { if (evt.persisted) reportCurrentUrl('pageshow'); });
 
   if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', inspectLightweightPageSignals, { once: true });
+    document.addEventListener('DOMContentLoaded', inspectPageFormSignals, { once: true });
   } else {
-    inspectLightweightPageSignals();
+    inspectPageFormSignals();
   }
 })();
